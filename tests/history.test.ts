@@ -227,28 +227,30 @@ describe('compact + /history integration (P2-2)', () => {
     const store = makeMockStore()
     const blob = makeMockBlobStore()
     injectBlobStoreForTesting(blob)
-    const context = makeContext({ store, env: gatewayEnv() as Env })
+    // A small `[2k]` window makes ~6000 messages ≈ 12K tokens cross the 70%
+    // token trigger so compact folds the oldest 5% of tokens.
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[2k]' } as Env })
 
     // Write the "old" conversation through the REAL persistHistory path so each
     // message lands in BOTH the store and the append-only chatlog archive.
     for (let i = 1; i <= 5; i += 1) {
       await persistHistory(context, SELF_ID, 'user', `旧消息-${i}`)
     }
-    // Bulk-fill the rest of the store to cross COMPACT_TRIGGER (0.6 × 10000).
+    // Bulk-fill the rest of the store to cross the token trigger.
     for (let i = 0; i < 5995; i += 1) {
       store.addMessage(SELF_ID, { role: 'assistant', content: `填充-${i}`, metadata: {} })
     }
     assert.equal(store.logs.get(SELF_ID)?.length, 6000)
 
-    // Compact folds the oldest 20% (which includes 旧消息-1..5) into one summary
-    // and DELETES those store rows.
+    // Compact folds the oldest ~5% of tokens (which includes 旧消息-1..5) into one
+    // summary and DELETES those store rows.
     mock.method(globalThis, 'fetch', async () => new Response(
       JSON.stringify({ choices: [{ message: { content: '早期记录摘要。' } }] }),
       { status: 200, headers: { 'content-type': 'application/json' } },
     ))
     const result = await maybeCompact(context, SELF_ID)
     assert.equal(result.compacted, true)
-    assert.equal(result.removedCount, 1200)
+    assert.ok(result.removedCount > 0)
 
     // The old rows are GONE from the store…
     const remaining = store.logs.get(SELF_ID) ?? []

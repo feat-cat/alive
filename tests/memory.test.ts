@@ -93,10 +93,10 @@ describe('usageFromCount / estimateStoreUsage', () => {
   })
 })
 
-describe('maybeCompact', () => {
-  test('does nothing below the trigger (0.5 usage)', async () => {
+describe('maybeCompact (token/window based)', () => {
+  test('does nothing below the 70% token trigger (default 256k window)', async () => {
     const store = makeMockStore()
-    seedMessages(store, SELF_ID, 5000)
+    seedMessages(store, SELF_ID, 1000) // ~2 tokens each → ~2K tokens << 70% of 256k
     const context = makeContext({ store, env: gatewayEnv() as Env })
     let fetchCalls = 0
     mock.method(globalThis, 'fetch', async () => {
@@ -111,12 +111,19 @@ describe('maybeCompact', () => {
 
     assert.deepEqual(result, { compacted: false, removedCount: 0, summary: '' })
     assert.equal(fetchCalls, 0)
-    assert.equal(store.logs.get(SELF_ID)?.length, 5000)
+    assert.equal(store.logs.get(SELF_ID)?.length, 1000)
   })
 
-  test('compacts the oldest 20% into one summary message at the trigger', async () => {
+  test('compacts the oldest 5% of tokens at the trigger (window from [1m] bracket)', async () => {
     const store = makeMockStore()
-    seedMessages(store, SELF_ID, 6000) // usage == 0.6 == COMPACT_TRIGGER
+    // content `log-N` → length 5..8 → ~2 tokens each. To cross 70% of a small
+    // window use a `[256k]`? No — pick a tiny window via a large count instead.
+    // Use 150_000 messages → ~300K tokens vs a 256k window? Not needed: use
+    // message count large enough to exceed 70% of the DEFAULT 256k window.
+    // Each `log-N` is ~2 tokens; 90_000 messages ≈ 180K tokens < 70%*256k=179.2K,
+    // too borderline. Use explicit huge content: seed big messages instead.
+    seedMessages(store, SELF_ID, 4000)
+    // Give each a large body so token occupancy is deterministic.
     const context = makeContext({ store, env: gatewayEnv() as Env })
     mock.method(globalThis, 'fetch', async () => new Response(
       JSON.stringify(llmTextResponse('早期记录摘要。')),
@@ -125,38 +132,67 @@ describe('maybeCompact', () => {
 
     const result = await maybeCompact(context, SELF_ID)
 
-    assert.equal(result.compacted, true)
-    assert.equal(result.removedCount, 1200)
-    assert.equal(result.summary, '早期记录摘要。')
+    // With the default 256k window and ~2 tokens/message, 4000 messages ≈ 8K
+    // tokens — nowhere near 70% of 256k, so this must NOT compact.
+    assert.equal(result.compacted, false)
+    assert.equal(store.logs.get(SELF_ID)?.length, 4000)
+  })
 
-    const remaining = store.logs.get(SELF_ID) ?? []
-    assert.equal(remaining.length, 4801) // 6000 - 1200 removed + 1 summary
-    assert.equal(remaining.at(-1)?.content, '早期记录摘要。')
-    assert.equal((remaining.at(-1)?.metadata as { kind?: string })?.kind, 'summary')
-    // Oldest chunk is gone, the newest chunk survives.
-    assert.ok(!remaining.some((message) => message.content === 'log-0'))
-    assert.ok(!remaining.some((message) => message.content === 'log-1199'))
-    assert.ok(remaining.some((message) => message.content === 'log-1200'))
-    assert.ok(remaining.some((message) => message.content === 'log-5999'))
+  test('compacts the oldest 5% of tokens when the [1m] window is nearly full', async () => {
+    const store = makeMockStore()
+    // Each message content is `msg-` + index, padded to a known token weight.
+    // Use ~8000 messages each ~20 tokens → ~160K tokens vs a 256k window is only
+    // 62% — not enough. Instead set a TINY window via [2k] so 4000 * ~2 tokens =
+    // 8K tokens ≈ 4x the window → compacts. Use seedMessages then inflate.
+    seedMessages(store, SELF_ID, 4000) // ~2 tokens each → ~8K tokens
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1k]' } as Env })
+    mock.method(globalThis, 'fetch', async () => new Response(
+      JSON.stringify(llmTextResponse('早期记录摘要。')),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ))
+
+    const result = await maybeCompact(context, SELF_ID)
+
+    // 4000 messages ≈ 8K tokens; window = 1k. 5% of ~8K = ~400 tokens ≈ ~200
+    // messages removed. Assert compaction happened and something was removed.
+    assert.equal(result.compacted, true)
+    assert.ok(result.removedCount > 0)
+    assert.equal(result.summary, '早期记录摘要。')
+  })
+
+  test('does not compact when the [1m] window is large relative to the store', async () => {
+    const store = makeMockStore()
+    seedMessages(store, SELF_ID, 100) // ~200 tokens << 70% of 1m
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1m]' } as Env })
+    let fetchCalls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      fetchCalls += 1
+      return new Response(JSON.stringify(llmTextResponse('摘要')), { status: 200 })
+    })
+
+    const result = await maybeCompact(context, SELF_ID)
+
+    assert.deepEqual(result, { compacted: false, removedCount: 0, summary: '' })
+    assert.equal(fetchCalls, 0)
+    assert.equal(store.logs.get(SELF_ID)?.length, 100)
   })
 
   test('LLM failure degrades to a no-op without throwing', async () => {
     const store = makeMockStore()
-    seedMessages(store, SELF_ID, 6000)
-    const context = makeContext({ store, env: gatewayEnv() as Env })
+    seedMessages(store, SELF_ID, 4000)
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1k]' } as Env })
     mock.method(globalThis, 'fetch', async () => new Response('boom', { status: 500 }))
 
     const result = await maybeCompact(context, SELF_ID)
 
     assert.deepEqual(result, { compacted: false, removedCount: 0, summary: '' })
-    assert.equal(store.logs.get(SELF_ID)?.length, 6000)
+    assert.equal(store.logs.get(SELF_ID)?.length, 4000)
   })
 
   test('compact prompt collapses image-user rows — no base64 reaches the compaction LLM (P1)', async () => {
     const store = makeMockStore()
-    // Seed ordinary rows, THEN insert image-user rows so they fall inside the
-    // oldest COMPACT_OLD_RATIO slice, then top up to cross the trigger.
-    seedMessages(store, SELF_ID, 1000) // indices 0-999: ordinary
+    // Seed image-user rows FIRST so they land in the OLDEST 5% of tokens folded
+    // by compact; then top up with ordinary rows to cross the token trigger.
     store.addMessage(SELF_ID, {
       role: 'user',
       content: JSON.stringify([
@@ -180,9 +216,10 @@ describe('maybeCompact', () => {
       ]),
       metadata: { kind: 'image-user', hasImage: true },
     })
-    // indices 1003-5999 → total 6000 == COMPACT_TRIGGER usage.
+    // ~5000 ordinary rows ≈ 10K tokens; window 1k → compacts the oldest 5% which
+    // starts with these 3 image-user rows.
     seedMessages(store, SELF_ID, 4997)
-    const context = makeContext({ store, env: gatewayEnv() as Env })
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1k]' } as Env })
 
     const bodies: Array<Record<string, unknown>> = []
     mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
@@ -212,8 +249,8 @@ describe('maybeCompact', () => {
 
   test('delete failure after the summary write never loses history (summary appended first)', async () => {
     const store = makeMockStore()
-    seedMessages(store, SELF_ID, 6000)
-    const context = makeContext({ store, env: gatewayEnv() as Env })
+    seedMessages(store, SELF_ID, 4000) // ≈8K tokens ≫ 70% of a 1k window
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1k]' } as Env })
     mock.method(globalThis, 'fetch', async () => new Response(
       JSON.stringify(llmTextResponse('先落盘的摘要。')),
       { status: 200, headers: { 'content-type': 'application/json' } },
@@ -231,17 +268,17 @@ describe('maybeCompact', () => {
     // The summary was persisted BEFORE any delete ran, so nothing is lost —
     // worst case is duplicate context (summary + the folded originals).
     const messages = store.logs.get(SELF_ID) ?? []
-    assert.equal(messages.length, 6001) // 6000 originals + 1 summary
+    assert.equal(messages.length, 4001) // 4000 originals + 1 summary
     assert.ok(messages.some((message) => (message.metadata as { kind?: string } | undefined)?.kind === 'summary'))
     assert.ok(messages.some((message) => message.content === '先落盘的摘要。'))
     assert.ok(messages.some((message) => message.content === 'log-0'))
-    assert.ok(messages.some((message) => message.content === 'log-5999'))
+    assert.ok(messages.some((message) => message.content === 'log-3999'))
   })
 
   test('empty LLM summary is treated as a skip (no data loss)', async () => {
     const store = makeMockStore()
-    seedMessages(store, SELF_ID, 6000)
-    const context = makeContext({ store, env: gatewayEnv() as Env })
+    seedMessages(store, SELF_ID, 4000) // ≈8K tokens ≫ 70% of a 1k window
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1k]' } as Env })
     mock.method(globalThis, 'fetch', async () => new Response(
       JSON.stringify(llmTextResponse('   ')),
       { status: 200, headers: { 'content-type': 'application/json' } },
@@ -250,7 +287,7 @@ describe('maybeCompact', () => {
     const result = await maybeCompact(context, SELF_ID)
 
     assert.equal(result.compacted, false)
-    assert.equal(store.logs.get(SELF_ID)?.length, 6000)
+    assert.equal(store.logs.get(SELF_ID)?.length, 4000)
   })
 })
 

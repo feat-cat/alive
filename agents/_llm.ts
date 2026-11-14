@@ -322,6 +322,14 @@ export interface GatewayEnv {
    * gateway keeps its default (thinking on).
    */
   reasoningEffort?: ReasoningEffort
+  /**
+   * Optional context-window (token) derived from a `[1m]`-style bracket on
+   * `AI_GATEWAY_MODEL` (e.g. `[1m]`, `[256k]`, `[256000]`). Absent when no
+   * bracket was configured — callers (auto-compact) then fall back to their own
+   * default (256k). The bracket is only a compact-trigger hint and is NEVER
+   * sent to the gateway as part of `model`.
+   */
+  contextWindow?: number
 }
 
 /** Accepted `AI_GATEWAY_MODEL` suffixes → `reasoning_effort` values. */
@@ -331,23 +339,63 @@ export type ReasoningEffort = (typeof REASONING_EFFORT_SUFFIXES)[number]
 export interface ParsedModel {
   modelName: string
   reasoningEffort?: ReasoningEffort
+  contextWindow?: number
+}
+
+/** Bracket match inside a model name: `[digits]` with an optional k/m unit. */
+const CONTEXT_WINDOW_RE = /\[(\d+)(?:[kKmM])?\]/
+
+/**
+ * Parse a context-window bracket marker (`[1m]` / `[256k]` / `[1000000]` /
+ * `[256000]`, case-insensitive k/m unit) into a token count. Returns the number
+ * of tokens (pure digits → as-is; `k` → ×1000; `m` → ×1_000_000), or undefined
+ * when the input is not a valid bracket (empty, negative, missing brackets, an
+ * unknown unit…).
+ */
+export function parseContextWindow(raw: string): number | undefined {
+  const match = /^\[(\d+)([kKmM])?\]$/.exec(raw.trim())
+  if (!match) return undefined
+  const value = Number(match[1])
+  const unit = match[2]
+  const multiplier = unit === 'k' || unit === 'K' ? 1000 : unit === 'm' || unit === 'M' ? 1_000_000 : 1
+  return value * multiplier
 }
 
 /**
- * Split an optional `:none|:low|:medium|:high|:max` suffix off a model name
- * (`AI_GATEWAY_MODEL`). The stripped name is sent as `model` and the suffix is
- * sent separately as `reasoning_effort` — the gateway accepts `none` (thinking
- * off), `low/medium/high` and `max` (thinking on / boosted). Unknown suffixes
- * (e.g. `:abc`) are ignored: the name is returned untouched with no effort, so
- * an arbitrary model id can never be mangled by a typo.
+ * Parse an `AI_GATEWAY_MODEL` value into its wire model name plus optional
+ * `reasoning_effort` (from a `:none|:low|:medium|:high|:max` suffix) and
+ * optional `contextWindow` (from a `[1m]`-style bracket). Both markers may
+ * appear in ANY order/combination (`[1m]:low`, `:low[1m]`, `[256k]`, `:max`).
+ * They are always stripped from the returned `modelName` — neither is ever
+ * sent to the gateway as part of `model`. Unknown `:suffix` values are ignored
+ * (the name stays untouched, no effort) so an arbitrary model id can never be
+ * mangled by a typo.
  */
 export function parseGatewayModel(raw: string): ParsedModel {
-  const model = raw.trim()
+  const out: ParsedModel = { modelName: '' }
+  let model = raw.trim()
+  let hadWindow = false
+  // 1. Strip the `[1m]`-style context-window bracket from anywhere.
+  const windowMatch = CONTEXT_WINDOW_RE.exec(model)
+  if (windowMatch) {
+    const window = parseContextWindow(windowMatch[0])
+    if (window !== undefined) out.contextWindow = window
+    hadWindow = true
+    model = model.slice(0, windowMatch.index) + model.slice(windowMatch.index + windowMatch[0].length)
+  }
+  // 2. Strip a trailing known reasoning-effort suffix. A leading `:` is only
+  //    treated as a suffix when a window bracket was present too (so a bare
+  //    `:none` keeps its model name, but `:low[1m]` strips both).
   const idx = model.lastIndexOf(':')
-  if (idx <= 0) return { modelName: model }
-  const suffix = model.slice(idx + 1)
-  if (!(REASONING_EFFORT_SUFFIXES as readonly string[]).includes(suffix)) return { modelName: model }
-  return { modelName: model.slice(0, idx), reasoningEffort: suffix as ReasoningEffort }
+  if (idx > 0 || (idx === 0 && hadWindow)) {
+    const suffix = model.slice(idx + 1)
+    if ((REASONING_EFFORT_SUFFIXES as readonly string[]).includes(suffix)) {
+      out.reasoningEffort = suffix as ReasoningEffort
+      model = model.slice(0, idx)
+    }
+  }
+  out.modelName = model
+  return out
 }
 
 /**
@@ -421,7 +469,7 @@ export function requireGatewayEnv(context: MakersContext): GatewayEnv {
   if (!apiKey) throw new Error('Missing environment variable: AI_GATEWAY_API_KEY')
   if (!baseUrl) throw new Error('Missing environment variable: AI_GATEWAY_BASE_URL')
   const parsed = parseGatewayModel((env.AI_GATEWAY_MODEL ?? '').trim() || DEFAULT_MODEL)
-  return { apiKey, baseUrl, model: parsed.modelName, reasoningEffort: parsed.reasoningEffort }
+  return { apiKey, baseUrl, model: parsed.modelName, reasoningEffort: parsed.reasoningEffort, contextWindow: parsed.contextWindow }
 }
 
 interface RawCompletion {

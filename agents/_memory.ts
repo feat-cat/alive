@@ -33,13 +33,14 @@
  */
 import {
   clampText,
+  DEFAULT_MODEL,
   nowIso,
   safeSegment,
   STORE_READ_LIMIT,
   type MakersContext,
   type StoreMessage,
 } from './_shared.ts'
-import { chatCompletion, stripImageContent, type LlmContent, type LlmContentPart, type LlmMessage, type ToolRunRecord } from './_llm.ts'
+import { chatCompletion, parseGatewayModel, stripImageContent, type LlmContent, type LlmContentPart, type LlmMessage, type ToolRunRecord } from './_llm.ts'
 import { getBlobStore, type BlobStore } from './_blob-tools.ts'
 
 const LOG_ROLE = 'assistant'
@@ -67,6 +68,17 @@ export const COMPACT_HIGH_WATER = 0.75
 export const COMPACT_TRIGGER = 0.6
 /** Only the oldest fraction of messages is folded into one summary. */
 export const COMPACT_OLD_RATIO = 0.2
+
+/**
+ * Default context window (tokens) used for token-based compaction when
+ * `AI_GATEWAY_MODEL` carries no `[1m]`-style window marker.
+ */
+export const DEFAULT_CONTEXT_WINDOW = 256_000
+
+/** Estimated-token occupancy fraction that triggers auto-compact. */
+export const COMPACT_TOKEN_TRIGGER = 0.7
+/** Fraction of the oldest context tokens folded on a token-based compact. */
+export const COMPACT_TOKEN_OLD_RATIO = 0.05
 
 export const DAILY_DIR = 'memory/daily/'
 export const MEMORY_PATH = 'memory/MEMORY.md'
@@ -467,6 +479,47 @@ export async function estimateStoreUsage(context: MakersContext, conversationId:
   }
 }
 
+/**
+ * Rough token estimate for one store message's content. Uses `content.length / 4`
+ * (≈1 token per ~4 ASCII chars); CJK text tends to run slightly denser than this
+ * but the estimator only needs a stable relative signal for the compact trigger,
+ * not a precise count. Empty/whitespace content yields 0.
+ */
+export function estimateMessageTokens(message: StoreMessage): number {
+  const content = message.content?.trim()
+  if (!content) return 0
+  return Math.ceil(content.length / 4)
+}
+
+/**
+ * Estimate the total token occupancy of the context store by summing each
+ * message's rough token estimate. Reads the whole store via cursor pagination
+ * (like compact itself) so the estimate tracks the actual byte weight, not just
+ * the message count. A missing store or read failure degrades to 0.
+ */
+export async function estimateStoreTokens(context: MakersContext, conversationId: string): Promise<number> {
+  const messages = await readAllStoreMessages(context, conversationId)
+  let total = 0
+  for (const message of messages) total += estimateMessageTokens(message)
+  return total
+}
+
+/**
+ * Resolve the context window (tokens) for auto-compact: parsed from the
+ * `[1m]`-style bracket on `AI_GATEWAY_MODEL`, falling back to
+ * `DEFAULT_CONTEXT_WINDOW` (256k) when no bracket is configured. An invalid
+ * bracket (or a non-string env) also falls back to the default.
+ */
+export function resolveContextWindow(context: MakersContext): number {
+  const env = context.env ?? {}
+  const raw = env.AI_GATEWAY_MODEL ?? ''
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = parseGatewayModel(raw.trim() || DEFAULT_MODEL)
+    if (parsed.contextWindow !== undefined) return parsed.contextWindow
+  }
+  return DEFAULT_CONTEXT_WINDOW
+}
+
 export interface CompactResult {
   compacted: boolean
   removedCount: number
@@ -495,10 +548,12 @@ function compactPromptText(message: StoreMessage): string {
 }
 
 /**
- * Auto-compact the context store. Runs only when usage >= COMPACT_TRIGGER;
- * folds the oldest COMPACT_OLD_RATIO messages into one summary message, then
- * deletes the originals. The summary is appended BEFORE any delete so a store
- * write that fails mid-way can never lose history — the worst outcome is
+ * Auto-compact the context store. Runs only when the estimated store token
+ * occupancy reaches `COMPACT_TOKEN_TRIGGER` (70%) of the context window
+ * (parsed from `AI_GATEWAY_MODEL`'s `[1m]` bracket, default 256k); folds the
+ * OLDEST `COMPACT_TOKEN_OLD_RATIO` (5%) of tokens into one summary message,
+ * then deletes the originals. The summary is appended BEFORE any delete so a
+ * store write that fails mid-way can never lose history — the worst outcome is
  * duplicate context (summary + the messages it folded), never data loss. LLM
  * failures degrade to a no-op — the next heartbeat retries.
  */
@@ -507,20 +562,32 @@ export async function maybeCompact(context: MakersContext, conversationId: strin
   let removedCount = 0
   let summary = ''
   try {
-    // Trigger decision comes from the platform-managed message count
-    // (getConversation().messageCount), so a huge store never needs a full read
-    // just to decide whether to compact — and the whole store is read through
-    // cursor pagination (getMessages caps `limit` at STORE_READ_LIMIT).
-    const count = await getStoreMessageCount(context, conversationId)
-    if (usageFromCount(count) < COMPACT_TRIGGER || count === 0) {
-      return { compacted: false, removedCount: 0, summary: '' }
-    }
-
+    // Token-based trigger: estimate the store's token occupancy and compare it
+    // against the resolved context window (default 256k). The whole store is
+    // read once through cursor pagination (getMessages caps `limit` at
+    // STORE_READ_LIMIT); the read also feeds the token slice below.
     const messages = await readAllStoreMessages(context, conversationId)
     if (messages.length === 0) return { compacted: false, removedCount: 0, summary: '' }
 
-    const oldCount = Math.max(1, Math.floor(messages.length * COMPACT_OLD_RATIO))
-    const oldest = messages.slice(0, oldCount)
+    const window = resolveContextWindow(context)
+    let totalTokens = 0
+    for (const message of messages) totalTokens += estimateMessageTokens(message)
+    if (totalTokens <= 0 || totalTokens / window < COMPACT_TOKEN_TRIGGER) {
+      return { compacted: false, removedCount: 0, summary: '' }
+    }
+
+    // Compact the OLDEST COMPACT_TOKEN_OLD_RATIO (5%) of TOKENS: walk the
+    // chronological list from the front, accumulating tokens until the 5%
+    // budget is spent (at least one message always survives).
+    const targetTokens = Math.max(1, Math.ceil(totalTokens * COMPACT_TOKEN_OLD_RATIO))
+    let acc = 0
+    let oldCount = 0
+    for (const message of messages) {
+      if (oldCount > 0 && acc >= targetTokens) break
+      acc += estimateMessageTokens(message)
+      oldCount += 1
+    }
+    const oldest = messages.slice(0, Math.max(1, oldCount))
     const deletable = oldest.filter((message): message is StoreMessage & { messageId: string } => Boolean(message.messageId))
     // Collapse image-bearing rows to text so the compaction LLM never receives
     // a JSON string full of base64 (P2: the compact prompt must stay plain text).

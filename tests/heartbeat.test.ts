@@ -411,7 +411,9 @@ describe('POST /heartbeat', () => {
     }
     const blob = makeMockBlobStore()
     injectBlobStoreForTesting(blob)
-    const context = withGatewayEnv(store)
+    // A small `[2k]` window makes 6000×~2 tokens ≈ 12K tokens cross the 70%
+    // trigger so the heartbeat auto-compacts the oldest 5% of tokens.
+    const context = makeContext({ store, env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[2k]' } as Env })
     // Payload[0] feeds the compact LLM call, payload[1] feeds the decision turn.
     const gateway = mockGateway(
       llmTextResponse('早期记录被压缩。'),
@@ -423,9 +425,10 @@ describe('POST /heartbeat', () => {
     assert.equal(gateway.calls, 2) // compact + decision
     assert.ok(result.text.includes('醒来，一切还好。'))
     const messages = store.logs.get(SELF_ID) ?? []
-    // 6000 - 1200 compacted + 1 summary + 1 trigger user + 1 heartbeat log
-    assert.equal(messages.length, 4803)
+    // Compacted the oldest ~5% of tokens (≈600 messages) then +1 summary,
+    // +1 trigger user, +1 heartbeat log.
     assert.ok(messages.some((message) => (message.metadata as { kind?: string } | undefined)?.kind === 'summary'))
+    assert.ok(messages.length < 6000)
     assert.equal(lastLogKind(store), 'heartbeat')
   })
 

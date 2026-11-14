@@ -144,7 +144,7 @@ alive/
 | --------------------- | --------------------- | -------------------------------------------- |
 | `AI_GATEWAY_API_KEY`  | 是                    | AI Gateway 密钥（Makers CLI 部署时自动注入） |
 | `AI_GATEWAY_BASE_URL` | 是                    | AI Gateway base URL（自动注入）              |
-| `AI_GATEWAY_MODEL`    | 否                    | 模型名，默认 `@makers/deepseek-v4-flash`；可加后缀 `:none\|:low\|:medium\|:high\|:max` 控制思考强度（`:none` 关闭思考；后缀会先剥掉，`model` 字段只发去掉后缀的名字）     |
+| `AI_GATEWAY_MODEL`    | 否                    | 模型名，默认 `@makers/deepseek-v4-flash`；可加 `[1m]`/`[256k]` 上下文窗口标记（自动压缩依据；会先剥掉，绝不发给网关）和/或 `:none\|:low\|:medium\|:high\|:max` 思考强度后缀（`:none` 关闭思考；后缀会先剥掉，`model` 字段只发去掉后缀的名字）。未配 `[1m]` 时上下文窗口默认 256k |
 | `TAVILY_API_KEY`      | 否（web_search / web_fetch 需要） | Tavily Web Search / Extract API 密钥，需手动 `env set` |
 | `ALIVE_TZ`            | 否                    | 喂给 AI 的墙钟所用 IANA 时区（如 `Asia/Shanghai`）；不设置 = 函数本地时区。EdgeOne Functions 运行在 UTC，需要北京时间时设 `ALIVE_TZ=Asia/Shanghai` |
 | `ALIVE_AUTH_TOKEN`    | 否                    | 可选 Bearer Token；设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`。不设置则全部开放（本地开发默认） |

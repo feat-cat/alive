@@ -170,7 +170,7 @@ If you have production `.md` chatlog data you want to keep:
 | -------------------- | ----------------- | ----------------------------------------------- |
 | `AI_GATEWAY_API_KEY` | Yes               | AI Gateway key (auto-injected by Makers CLI)    |
 | `AI_GATEWAY_BASE_URL`| Yes               | AI Gateway base URL (auto-injected)             |
-| `AI_GATEWAY_MODEL`   | No                | Model name, default `@makers/deepseek-v4-flash`. Optional `:none\|:low\|:medium\|:high\|:max` suffix controls the gateway `reasoning_effort` (`:none` disables thinking; the suffix is stripped before it is sent as `model`) |
+| `AI_GATEWAY_MODEL`   | No                | Model name, default `@makers/deepseek-v4-flash`. Optional `[1m]`/`[256k]` context-window marker (auto-compact trigger; stripped before it is sent as `model`) and/or `:none\|:low\|:medium\|:high\|:max` suffix controlling `reasoning_effort` (`:none` disables thinking; the suffix is stripped too). Both may combine in any order, e.g. `@makers/deepseek-v4.1-flash[1m]:low`. Without a window marker the default context window is 256k |
 | `TAVILY_API_KEY`     | No (for web_search / web_fetch)| Tavily Web Search / Extract API key, set via `env set`    |
 | `ALIVE_TZ`           | No                | IANA timezone for the wall clock shown to the AI (e.g. `Asia/Shanghai`); unset = function-local timezone. EdgeOne Functions run in UTC, so for Beijing time set `ALIVE_TZ=Asia/Shanghai` |
 | `ALIVE_AUTH_TOKEN`   | No                | Optional bearer token; when set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>`. Unset = open (local dev) |

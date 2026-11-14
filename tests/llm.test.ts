@@ -6,7 +6,7 @@
 import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseGatewayModel, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
+import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
 import { gatewayEnv, makeContext } from './_helpers.ts'
 
 /** Instant retries for the test suite: retries still happen, but never sleep. */
@@ -1505,6 +1505,86 @@ describe('model reasoning-effort suffix (:none|:low|:medium|:high|:max)', () => 
     assert.equal(bodies[0]?.stream, true)
     assert.equal(bodies[0]?.model, '@makers/deepseek-v4-flash')
     assert.equal(bodies[0]?.reasoning_effort, 'none')
+  })
+})
+
+describe('model context-window bracket ([1m] / [256k])', () => {
+  test('parseContextWindow parses k/m/digit tokens (case-insensitive)', () => {
+    assert.equal(parseContextWindow('[1m]'), 1_000_000)
+    assert.equal(parseContextWindow('[1M]'), 1_000_000)
+    assert.equal(parseContextWindow('[256k]'), 256_000)
+    assert.equal(parseContextWindow('[256K]'), 256_000)
+    assert.equal(parseContextWindow('[1000000]'), 1_000_000)
+    assert.equal(parseContextWindow('[256000]'), 256_000)
+  })
+
+  test('parseContextWindow returns undefined for invalid brackets', () => {
+    assert.equal(parseContextWindow('[1]x'), undefined)
+    assert.equal(parseContextWindow('1m'), undefined)
+    assert.equal(parseContextWindow('[]'), undefined)
+    assert.equal(parseContextWindow('[x]'), undefined)
+    assert.equal(parseContextWindow('[1mb]'), undefined)
+    assert.equal(parseContextWindow(''), undefined)
+    assert.equal(parseContextWindow('[1m][2k]'), undefined)
+  })
+
+  test('parseGatewayModel strips a [1m] bracket and exposes contextWindow', () => {
+    const parsed = parseGatewayModel('@makers/deepseek-v4.1-flash[1m]')
+    assert.equal(parsed.modelName, '@makers/deepseek-v4.1-flash')
+    assert.equal(parsed.contextWindow, 1_000_000)
+    assert.equal(parsed.reasoningEffort, undefined)
+    const k = parseGatewayModel('@makers/deepseek-v4.1-flash[256k]')
+    assert.equal(k.modelName, '@makers/deepseek-v4.1-flash')
+    assert.equal(k.contextWindow, 256_000)
+  })
+
+  test('parseGatewayModel handles [window] and :effort in any order/combination', () => {
+    // [1m]:low
+    const a = parseGatewayModel('@makers/deepseek-v4.1-flash[1m]:low')
+    assert.equal(a.modelName, '@makers/deepseek-v4.1-flash')
+    assert.equal(a.contextWindow, 1_000_000)
+    assert.equal(a.reasoningEffort, 'low')
+    // :low[1m]
+    const b = parseGatewayModel('@makers/deepseek-v4.1-flash:low[1m]')
+    assert.equal(b.modelName, '@makers/deepseek-v4.1-flash')
+    assert.equal(b.contextWindow, 1_000_000)
+    assert.equal(b.reasoningEffort, 'low')
+    // [256k] alone
+    const c = parseGatewayModel('@makers/deepseek-v4.1-flash[256k]')
+    assert.equal(c.contextWindow, 256_000)
+    assert.equal(c.reasoningEffort, undefined)
+    // :max alone
+    const d = parseGatewayModel('@makers/deepseek-v4.1-flash:max')
+    assert.equal(d.contextWindow, undefined)
+    assert.equal(d.reasoningEffort, 'max')
+  })
+
+  test('buildChatBody model never carries the [1m] bracket or :suffix', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    })
+
+    await chatCompletion({
+      context: makeContext({ env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1m]:low' } }),
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      maxTurns: 1,
+    })
+
+    assert.ok(bodies.length >= 1)
+    assert.equal(bodies[0]?.model, '@makers/deepseek-v4.1-flash')
+    assert.ok(!String(bodies[0]?.model).includes('[1m]'))
+    assert.equal(bodies[0]?.reasoning_effort, 'low')
+  })
+
+  test('requireGatewayEnv exposes contextWindow from a [1m] bracket', () => {
+    const parsed = requireGatewayEnv(makeContext({
+      env: { ...gatewayEnv(), AI_GATEWAY_MODEL: '@makers/deepseek-v4.1-flash[1m]' },
+    }))
+    assert.equal(parsed.model, '@makers/deepseek-v4.1-flash')
+    assert.equal(parsed.contextWindow, 1_000_000)
   })
 })
 
