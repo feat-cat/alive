@@ -34,6 +34,7 @@ import { CHAT_CONVERSATION_MODE, TURN_ACTIVE_MS } from './chat.ts'
 import { buildPersona, humanNowText, readTimeZone } from './_persona.ts'
 import { getState, updateState, type AgentState } from './_state.ts'
 import {
+  appendChatlogRecord,
   appendDailyLog,
   appendLog,
   clampMemoryForContext,
@@ -275,6 +276,11 @@ export async function runHeartbeat(
     if (workspaceToolCalled && context.sandbox) {
       await snapshotWorkspaceToBlob(context, conversationId, workspaceRoot(conversationId)).catch(() => {})
     }
+    // A genuine LLM failure is archived to the chatlog ONLY (never the store,
+    // so the AI context stays clean — the un-replied user message remains the
+    // next model input and the wake trigger stays visible). Best-effort: a
+    // Blob failure degrades silently, never breaking the main flow.
+    await archiveHeartbeatErrorBestEffort(context, error)
     throw error
   } finally {
     clearTimeout(timer)
@@ -361,6 +367,38 @@ async function appendDailySafe(context: MakersContext, text: string): Promise<vo
     await appendDailyLog(context, text)
   } catch {
     /* degrade silently — the store log still holds this heartbeat */
+  }
+}
+
+/** Short, stable error message for the archived JSON record (no stack noise). */
+function errorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  return raw.length > 500 ? `${raw.slice(0, 500)}…` : raw
+}
+
+/**
+ * Archive a failed heartbeat turn into the chatlog ONLY (never the store, so
+ * the AI context stays clean — the un-replied user message remains the next
+ * model input). The record content is a JSON string so /history and the
+ * chatlog tools can show a structured failure. Best-effort: a Blob failure
+ * degrades silently, never breaking the main flow.
+ */
+async function archiveHeartbeatErrorBestEffort(context: MakersContext, error: unknown): Promise<void> {
+  try {
+    const name = error instanceof Error ? error.name : 'Error'
+    const record = JSON.stringify({
+      ok: false,
+      error: errorMessage(error),
+      name,
+      ts: nowIso(),
+    })
+    await appendChatlogRecord(context, {
+      role: 'system',
+      content: record,
+      kind: 'error',
+    })
+  } catch {
+    /* degrade silently — the store flow never depends on the archive */
   }
 }
 

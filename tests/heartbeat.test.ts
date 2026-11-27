@@ -342,6 +342,45 @@ describe('POST /heartbeat', () => {
     assert.equal(sandbox.filesMap.size, 0)
   })
 
+  test('LLM failure archives a JSON error chatlog record and never writes it to the store', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    // A real user message is waiting — the failure must leave it unanswered in
+    // the store so the next heartbeat still sees it.
+    store.addMessage(SELF_ID, { role: 'user', content: '你在吗？', metadata: {} })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mockGatewayError(503)
+
+    const res = await heartbeatOnRequest(withGatewayEnv(store))
+    assert.equal(res.status, 500) // errorResponse still maps to a stable 500
+    const body = (await res.json()) as { ok: boolean; error: string }
+    assert.equal(body.ok, false)
+    assert.match(body.error, /AI gateway HTTP 503/)
+
+    // The failure is archived to the chatlog with kind:'error' and a JSON
+    // content so /history and the chatlog tools can render it structurally.
+    const chatlog = (blob.blobMap.get(`chatlog/${dateKey(new Date())}.jsonl`) ?? '')
+      .split('\n')
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as { role: string; kind: string; content: string })
+    const errorRecord = chatlog.find((record) => record.kind === 'error')
+    assert.ok(errorRecord, 'an error record is archived into the chatlog')
+    const parsed = JSON.parse(errorRecord?.content ?? '') as { ok: boolean; error: string; name: string; ts: string }
+    assert.equal(parsed.ok, false)
+    assert.match(parsed.error, /AI gateway HTTP 503/)
+    assert.equal(typeof parsed.name, 'string')
+    assert.equal(typeof parsed.ts, 'string')
+
+    // The store keeps ONLY the user message + the wake trigger — no error row,
+    // no assistant row, so the AI context stays clean for the next heartbeat.
+    assert.equal(store.messageLog.length, 2)
+    assert.equal(store.messageLog[0]?.role, 'user')
+    assert.equal(store.messageLog[0]?.content, '你在吗？')
+    assert.equal(store.messageLog[1]?.role, 'user')
+    assert.equal((store.messageLog[1]?.metadata as { kind?: string } | undefined)?.kind, 'heartbeat')
+    assert.equal(lastLogKind(store), undefined)
+  })
+
   test('LLM failure AFTER a workspace_* call: sandbox is snapshotted (partial progress saved)', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
     const sandbox = makeMockSandbox()
