@@ -11,6 +11,7 @@
  */
 import {
   BLOB_STORE_NAME,
+  MAX_IMAGE_BYTES,
   safeSegment,
   type MakersContext,
 } from './_shared.ts'
@@ -97,19 +98,126 @@ export async function listBlobKeys(context: MakersContext, conversationId: strin
 }
 
 /* ------------------------------------------------------------------ */
+/* Media read helpers (blob_read / workspace_read `asMedia`)          */
+/* ------------------------------------------------------------------ */
+
+/** Max characters returned by a text blob_read (existing behaviour). */
+const BLOB_TEXT_READ_LIMIT = 8_000
+
+/** Tool result carrying an OpenAI multimodal content array (`LlmContentPart[]`). */
+export interface MediaToolResult {
+  content: string
+  media?: { type: 'image_url'; image_url: { url: string } }[]
+  isError?: boolean
+}
+
+/** Content-type → base64 MIME prefix for images supported by the gateway. */
+const IMAGE_MIME_RE = /^image\/(png|jpe?g|gif|webp)(?:[;\s]|$)/i
+
+/** Blob key extension → MIME type (for keys without a stored contentType). */
+const IMAGE_EXTENSION_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+}
+
+/**
+ * True when a MIME type is an image the model can see (4 types). Used when a
+ * blob key carries a stored contentType header; the key-extension helper below
+ * is the primary signal for plain string reads.
+ */
+export function isImageMimeType(mime: string | undefined): boolean {
+  return typeof mime === 'string' && IMAGE_MIME_RE.test(mime.trim())
+}
+
+/** True when a blob key's extension looks like an image (e.g. `a/b.png`). */
+export function imageMimeFromKey(key: string): string | null {
+  const last = key.trim().toLowerCase().split(/[\\/]/).pop() ?? ''
+  const dot = last.lastIndexOf('.')
+  if (dot < 0) return null
+  return IMAGE_EXTENSION_MIME[last.slice(dot + 1)] ?? null
+}
+
+/** Clamp a base64 `data:` URL by its decoded byte length; returns null when too big. */
+export function clampDataUrlToMaxBytes(url: string, maxBytes: number): string | null {
+  const comma = url.indexOf(',')
+  if (comma < 0) return null
+  const b64 = url.slice(comma + 1)
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+  const bytes = Math.max(0, Math.floor((b64.length * 3) / 4) - padding)
+  return bytes <= maxBytes ? url : null
+}
+
+/**
+ * Decode a raw Blob value (string / Uint8Array / ArrayBuffer) into its UTF-8
+ * text. Mirrors `textFromSandboxRead` so every read path shares one rule.
+ */
+function textFromBlobValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value instanceof Uint8Array) return new TextDecoder().decode(value)
+  if (value instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(value))
+  return String(value ?? '')
+}
+
+/* ------------------------------------------------------------------ */
 /* Tools (registered in _tools.ts)                                    */
 /* ------------------------------------------------------------------ */
 
-export async function blobReadTool(context: MakersContext, conversationId: string, args: Record<string, unknown>): Promise<{ content: string; isError?: boolean }> {
+/**
+ * Read a persisted Blob key. Default (no `asMedia`): text, clamped to 8000
+ * chars — existing callers are untouched. With `asMedia: true` an image key
+ * (by extension: png/jpg/jpeg/gif/webp) is returned as an OpenAI multimodal
+ * content array (`media`), base64-embedded, clamped to MAX_IMAGE_BYTES; a
+ * non-image key falls back to the plain text behaviour. Any failure stays an
+ * `{ isError: true }` result — never a throw.
+ */
+export async function blobReadTool(
+  context: MakersContext,
+  conversationId: string,
+  args: Record<string, unknown>,
+): Promise<MediaToolResult> {
   try {
     const key = typeof args.key === 'string' ? args.key : ''
     if (!key) return { content: 'blob_read requires "key".', isError: true }
-    const text = await readBlobText(context, conversationId, key)
-    if (text === null) return { content: `Blob key '${key}' not found.`, isError: true }
-    return { content: text.slice(0, 8_000) }
+    const asMedia = args.asMedia === true
+    const store = await getBlobStore()
+    const value = await store.get(scopedBlobKey(conversationId, key))
+    if (value === null || value === undefined) return { content: `Blob key '${key}' not found.`, isError: true }
+    // `asMedia` + image → return the media array (or a text fallback when the
+    // payload cannot be decoded as an image or exceeds MAX_IMAGE_BYTES).
+    if (asMedia) {
+      const mime = imageMimeFromKey(key)
+      if (mime !== null && (typeof value === 'string' || value instanceof Uint8Array || value instanceof ArrayBuffer)) {
+        const bytes = typeof value === 'string'
+          ? new TextEncoder().encode(value)
+          : value instanceof Uint8Array
+            ? value
+            : new Uint8Array(value)
+        const base64 = bytesToBase64(bytes)
+        const url = clampDataUrlToMaxBytes(`data:${mime};base64,${base64}`, MAX_IMAGE_BYTES)
+        if (url !== null) return { content: '', media: [{ type: 'image_url', image_url: { url } }] }
+        // Oversized image (≤4MB rule): never ship the base64; degrade to a hint.
+        return { content: `Blob key '${key}' is an image over ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB — read it to the sandbox instead.`, isError: true }
+      }
+      // Non-image or non-decodable → text fallback (the `media` field is absent).
+    }
+    const text = textFromBlobValue(value)
+    return { content: text.slice(0, BLOB_TEXT_READ_LIMIT) }
   } catch (error) {
     return { content: error instanceof Error ? error.message : String(error), isError: true }
   }
+}
+
+/** ArrayBuffer/Uint8Array → base64 string (runs in the EdgeOne Workers runtime). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+  }
+  return btoa(binary)
 }
 
 export async function blobWriteTool(context: MakersContext, conversationId: string, args: Record<string, unknown>): Promise<{ content: string; isError?: boolean }> {

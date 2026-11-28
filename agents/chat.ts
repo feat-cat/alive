@@ -61,6 +61,7 @@ import {
   isVisionUnsupportedError,
   safeParseArguments,
   streamChatCompletion,
+  toolResultContent,
   truncatedToolsNote,
   TOOL_ONLY_REPLY_NOTE,
   type LlmContent,
@@ -358,7 +359,6 @@ export async function runChat(
         // Feature ②: fold interrupt-queue user messages into the next LLM request.
         drainMessages: async () => drainQueue(context, conversationId),
       },
-      hasImages,
     )
 
     // Feature ③: the model declined — end the turn with a context row, no text.
@@ -421,13 +421,19 @@ export async function runChat(
 /** Run `chatCompletion`, retrying once WITHOUT images when the gateway rejects them. */
 async function chatCompletionWithVisionFallback(
   options: Parameters<typeof chatCompletion>[0],
-  hasImages: boolean,
 ): Promise<Awaited<ReturnType<typeof chatCompletion>>> {
   try {
     return await chatCompletion(options)
   } catch (error) {
-    if (hasImages && isVisionUnsupportedError(error)) {
-      return await chatCompletion({ ...options, messages: degradeVisionMessages(options.messages) })
+    // Vision degradation fires for BOTH user-sent images AND tool-produced
+    // media (blob_read/workspace_read `asMedia`): the retry strips image parts
+    // from every message AND composes tool results with media dropped.
+    if (isVisionUnsupportedError(error)) {
+      return await chatCompletion({
+        ...options,
+        messages: degradeVisionMessages(options.messages),
+        stripToolMedia: true,
+      })
     }
     throw error
   }
@@ -663,6 +669,10 @@ async function* streamChatTurn(
   // `current` once the total exceeds TOOL_RESULT_CONTEXT_BUDGET, and the turn
   // then winds down instead of starting another gateway request.
   let toolResultBytes = 0
+  // Set true after a vision-unsupported 400: the same round is re-run with all
+  // image parts stripped and any further tool media dropped, so the streamed
+  // turn never 400-loops on a `blob_read asMedia` image.
+  let stripToolMedia = false
 
   for (let turn = 1; turn <= CHAT_MAX_TURNS; turn += 1) {
     if (signal?.aborted) throw abortError()
@@ -673,7 +683,22 @@ async function* streamChatTurn(
     // can't end the conversation with a tool call. (The persona/memory already
     // explains this so the model isn't surprised.)
     const turnTools = turn >= CHAT_MAX_TURNS ? EMPTY_TOOLS : tools
-    const { fullText, reasoning, toolCalls } = yield* streamOneTurn(context, conversationId, current, turnTools, signal)
+    let round: { fullText: string; reasoning: string; toolCalls: LlmToolCall[] }
+    try {
+      round = yield* streamOneTurn(context, conversationId, current, turnTools, signal)
+    } catch (error) {
+      // Vision degradation for tool-produced media: the gateway rejected the
+      // image parts already in `current`. Strip them and retry THIS round once
+      // (never a fresh turn — the tool work before it stays).
+      if (!stripToolMedia && isVisionUnsupportedError(error)) {
+        current = degradeVisionMessages(current)
+        stripToolMedia = true
+        round = yield* streamOneTurn(context, conversationId, current, turnTools, signal)
+      } else {
+        throw error
+      }
+    }
+    const { fullText, reasoning, toolCalls } = round
 
     // Accumulate whatever the model said this round. An empty-text round (model
     // only emits tool_calls, no prose) must not affect later rounds.
@@ -739,7 +764,15 @@ async function* streamChatTurn(
       }
       if (!budgetExceeded) {
         toolResultBytes += modelText.length
-        current = [...current, { role: 'tool', tool_call_id: call.id, name: call.name, content: modelText }]
+        current = [...current, {
+          role: 'tool',
+          tool_call_id: call.id,
+          name: call.name,
+          // A media-bearing result is composed into a multimodal content array
+          // (same as the JSON path) so the streamed next round can see the image.
+          // After a vision-unsupported 400 the media is dropped instead.
+          content: toolResultContent(result, !stripToolMedia),
+        }]
       }
     }
     // The 5th+ tool calls were cut this round — tell the model so it knows the

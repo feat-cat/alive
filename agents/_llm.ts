@@ -219,7 +219,38 @@ export interface ToolRunner {
     name: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
-  ): Promise<{ content: string; isError?: boolean; declined?: boolean; declineReason?: string }>
+  ): Promise<{
+    content: string
+    isError?: boolean
+    declined?: boolean
+    declineReason?: string
+    /** Optional multimodal image parts (blob_read/workspace_read `asMedia`). */
+    media?: LlmImagePart[]
+  }>
+}
+
+/**
+ * Compose the `role:'tool'` message content from a tool result: a plain string
+ * when no media (or the result errored), otherwise a multimodal content array
+ * with any text first, then the `image_url` parts. The gateway retries a
+ * vision-unsupported 400 through the existing degradation path. Pass
+ * `keepMedia = false` on a vision-degraded retry so the tool media never
+ * reaches the gateway again (an empty-text result gets a placeholder).
+ */
+export function toolResultContent(
+  result: { content: string; isError?: boolean; media?: LlmImagePart[] },
+  keepMedia = true,
+): LlmContent {
+  const media = result.media
+  if (result.isError === true || !media || media.length === 0) return result.content
+  if (!keepMedia) {
+    const text = result.content.trim()
+    return text ? text : '（图片已省略，当前模型不支持视觉输入）'
+  }
+  const parts: LlmContentPart[] = []
+  if (result.content.trim()) parts.push({ type: 'text', text: result.content })
+  parts.push(...media)
+  return parts
 }
 
 export interface ChatOptions {
@@ -247,6 +278,13 @@ export interface ChatOptions {
    * Returns [] when there is nothing to drain.
    */
   drainMessages?: (messages: LlmMessage[]) => Promise<LlmMessage[]>
+  /**
+   * Vision-degraded retry: set true when the caller is re-running a turn WITHOUT
+   * images after the gateway rejected a previous multimodal request. Tool results
+   * are then composed with media stripped (`toolResultContent(result, false)`)
+   * so a `blob_read asMedia` image never reaches the gateway a second time.
+   */
+  stripToolMedia?: boolean
 }
 
 /**
@@ -757,6 +795,7 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
     signal,
     temperature = 0.6,
     maxTokens,
+    stripToolMedia = false,
   } = options
   const maxTurns = Math.max(1, options.maxTurns ?? DEFAULT_MAX_TURNS)
   const accumulateText = options.accumulateText === true
@@ -892,7 +931,11 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
           role: 'tool',
           tool_call_id: call.id,
           name: call.name,
-          content: text,
+          // A media-bearing result (blob_read/workspace_read `asMedia`) is
+          // composed into a multimodal content array so the next round can see
+          // the image; the persisted `run.content` stays text-only. On a
+          // vision-degraded retry (`stripToolMedia`) the media is dropped.
+          content: toolResultContent(result, !stripToolMedia),
         })
       }
     }

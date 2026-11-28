@@ -210,6 +210,8 @@ describe('POST /chat', () => {
     const tools = (bodies[0] as { tools?: Array<{ function: { name: string } }> }).tools ?? []
     const names = tools.map((tool) => tool.function.name)
     assert.ok(names.includes('web_search'))
+    assert.ok(names.includes('web_fetch'))
+    assert.ok(names.includes('web_download'))
     assert.ok(names.includes('blob_read'))
     assert.ok(names.includes('blob_write'))
     assert.ok(names.includes('workspace_list'))
@@ -731,6 +733,53 @@ describe('POST /chat', () => {
     assert.equal(store.messageLog.at(-1)?.content, '好的，我先查一下。查完了，答案是 42。')
     const toolRows = store.messageLog.filter((row) => row.role === 'assistant' && row.metadata?.kind === 'tool')
     assert.equal(toolRows.length, 2)
+  })
+
+  test('JSON path: a blob_read asMedia tool result flows to the gateway as image_url parts, then retries without images on a vision-400', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore({ 'projects/eo-self/photo.png': 'fake-png' })
+    injectBlobStoreForTesting(blob)
+    const toolArgs = JSON.stringify({ key: 'photo.png', asMedia: true })
+    const bodies: Array<Record<string, unknown>> = []
+    let fetchCalls = 0
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      fetchCalls += 1
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      if (fetchCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '我来看看。', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'blob_read', arguments: toolArgs } }] } }],
+          }),
+          { status: 200 },
+        )
+      }
+      if (fetchCalls === 2) {
+        return new Response('{"error":"image_url is not supported by this model"}', { status: 400 })
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: '抱歉，我无法直接看图。' } }] }), { status: 200 })
+    })
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '看看这张图片', stream: false },
+    }))
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { ok: boolean; reply: string }
+    assert.equal(body.reply, '抱歉，我无法直接看图。')
+    assert.equal(fetchCalls, 3)
+
+    // The second request carries the tool result as a multimodal content array.
+    const second = bodies[1]?.messages as Array<{ role: string; content: unknown }>
+    const toolRow = [...second].reverse().find((m) => m.role === 'tool')
+    assert.ok(Array.isArray(toolRow?.content))
+    assert.deepEqual(toolRow?.content, [
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,ZmFrZS1wbmc=' } },
+    ])
+
+    // The vision-degraded retry (call 3) must contain no image_url anywhere.
+    const third = JSON.stringify(bodies[2]?.messages ?? [])
+    assert.ok(!third.includes('image_url'))
   })
 
   test('JSON path (stream:false): tool-only rounds end in a forced-text final round (no neutral note)', async () => {

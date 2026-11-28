@@ -8,12 +8,16 @@
 import { afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { executeWebFetch, executeWebSearch, isPrivateUrl, setTavilyRetryForTesting, TAVILY_RETRY_MAX } from '../agents/_tavily.ts'
+import { executeWebDownload, executeWebFetch, executeWebSearch, isPrivateUrl, setTavilyRetryForTesting } from '../agents/_tavily.ts'
+import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
+import { SELF_ID } from '../agents/_shared.ts'
+import { makeContext, makeMockBlobStore } from './_helpers.ts'
 
 const API_KEY = 'test-tavily-key'
 
 afterEach(() => {
   mock.restoreAll()
+  injectBlobStoreForTesting(null)
   setTavilyRetryForTesting([0, 0])
 })
 
@@ -91,79 +95,6 @@ describe('executeWebFetch input validation', () => {
     assert.match(fractional.content, /max_chars/)
   })
 
-  test('returns isError when TAVILY_API_KEY is empty', async () => {
-    const result = await executeWebFetch('   ', { urls: ['https://example.com'] })
-    assert.equal(result.isError, true)
-    assert.match(result.content, /TAVILY_API_KEY/)
-  })
-})
-
-describe('executeWebFetch success formatting', () => {
-  test('formats a successful extract result and sends the expected /extract request', async () => {
-    const captured: { url: string; init: RequestInit } = { url: '', init: {} }
-    mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
-      captured.url = String(input)
-      captured.init = init ?? {}
-      return new Response(
-        JSON.stringify({
-          results: [
-            { url: 'https://example.com/page', title: 'Example Page', content: 'Some page body text.' },
-          ],
-          failed_results: [],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      )
-    })
-
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/page'], max_chars: 500 })
-    assert.equal(result.isError, undefined)
-    assert.match(result.content, /Example Page/)
-    assert.match(result.content, /Some page body text/)
-
-    assert.equal(captured.url, 'https://api.tavily.com/extract')
-    const headers = captured.init.headers as Record<string, string>
-    assert.equal(headers.Authorization, `Bearer ${API_KEY}`)
-    assert.equal(headers['Content-Type'], 'application/json')
-    const body = JSON.parse(String(captured.init.body)) as { urls: string[]; max_chars: number }
-    assert.deepEqual(body.urls, ['https://example.com/page'])
-    assert.equal(body.max_chars, 500)
-  })
-
-  test('truncates long page content to max_chars with an ellipsis', async () => {
-    mock.method(globalThis, 'fetch', async () =>
-      new Response(
-        JSON.stringify({
-          results: [{ url: 'https://example.com/long', title: 'Long Page', content: 'A'.repeat(200) }],
-          failed_results: [],
-        }),
-        { status: 200 },
-      ))
-
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/long'], max_chars: 100 })
-    assert.equal(result.isError, undefined)
-    assert.ok(result.content.includes('…'))
-    assert.ok(!result.content.includes('A'.repeat(150)), 'content beyond max_chars must be cut off')
-  })
-
-  test('marks failed URLs from failed_results', async () => {
-    mock.method(globalThis, 'fetch', async () =>
-      new Response(
-        JSON.stringify({
-          results: [{ url: 'https://example.com/ok', title: 'OK', content: 'fine' }],
-          failed_results: [{ url: 'https://example.com/bad', error: '404 Not Found' }],
-        }),
-        { status: 200 },
-      ))
-
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/ok', 'https://example.com/bad'] })
-    assert.equal(result.isError, undefined)
-    assert.match(result.content, /https:\/\/example\.com\/bad/)
-    assert.match(result.content, /failed/)
-    assert.match(result.content, /404 Not Found/)
-  })
-})
-
-describe('executeWebFetch failures', () => {
   test('returns isError when fetch throws (network failure)', async () => {
     mock.method(globalThis, 'fetch', async () => {
       throw new Error('socket hang up')
@@ -173,7 +104,7 @@ describe('executeWebFetch failures', () => {
     assert.match(result.content, /socket hang up/)
   })
 
-  test('returns isError when the extract backend responds non-200', async () => {
+  test('returns isError when a page responds non-200', async () => {
     mock.method(globalThis, 'fetch', async () => new Response('bad gateway', { status: 502, statusText: 'Bad Gateway' }))
     const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/page'] })
     assert.equal(result.isError, true)
@@ -181,82 +112,163 @@ describe('executeWebFetch failures', () => {
   })
 })
 
-describe('Tavily retry (M4)', () => {
-  test('429 retries then succeeds after a retryable status', async () => {
-    setTavilyRetryForTesting([0, 0])
-    let calls = 0
-    mock.method(globalThis, 'fetch', async () => {
-      calls += 1
-      if (calls === 1) return new Response('rate limited', { status: 429 })
-      return new Response(
-        JSON.stringify({ results: [{ url: 'https://example.com/page', title: 'OK', content: 'fine' }], failed_results: [] }),
-        { status: 200 },
-      )
+describe('executeWebFetch native fetch + local extraction', () => {
+  test('fetches the page directly and strips tags to text (no Tavily call)', async () => {
+    const captured: { url: string; init: RequestInit } = { url: '', init: {} }
+    mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+      captured.url = String(input)
+      captured.init = init ?? {}
+      const html =
+        '<html><head><title>Example Page</title></head><body>' +
+        '<style>.x{color:red}</style><script>var x=1;</script>' +
+        '<h1>Hello</h1><p>Some <b>page</b> body text.</p><br>Second line' +
+        '</body></html>'
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } })
     })
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/page'] })
+
+    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/page'], max_chars: 500 })
     assert.equal(result.isError, undefined)
-    assert.match(result.content, /fine/)
-    assert.equal(calls, 2, '429 must be retried once before the success')
+    assert.match(result.content, /Example Page/)
+    assert.match(result.content, /Some page body text/)
+    assert.ok(!result.content.includes('<script>'), 'script tags must be stripped')
+    assert.ok(!result.content.includes('<style>'), 'style tags must be stripped')
+    assert.equal(captured.url, 'https://example.com/page')
+    const headers = captured.init.headers as Record<string, string>
+    assert.ok(headers['User-Agent'], 'a browser-ish User-Agent is sent')
+    assert.ok(headers['Accept-Language'], 'Accept-Language is sent')
   })
 
-  test('5xx retries then succeeds', async () => {
-    setTavilyRetryForTesting([0, 0])
-    let calls = 0
-    mock.method(globalThis, 'fetch', async () => {
-      calls += 1
-      if (calls <= 2) return new Response('upstream', { status: 503 })
-      return new Response(
-        JSON.stringify({ results: [{ url: 'https://example.com/p', title: 'Back', content: 'recovered' }], failed_results: [] }),
-        { status: 200 },
-      )
-    })
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/p'] })
+  test('truncates long page content to max_chars with an ellipsis', async () => {
+    mock.method(globalThis, 'fetch', async () =>
+      new Response(`<html><body>${'<p>A</p>'.repeat(200)}</body></html>`, { status: 200 }))
+
+    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/long'], max_chars: 100 })
     assert.equal(result.isError, undefined)
-    assert.match(result.content, /recovered/)
-    assert.equal(calls, 3, '503 must be retried twice')
+    assert.ok(result.content.includes('…'))
+    assert.ok(result.content.length < 200, 'content beyond max_chars must be cut off')
   })
 
-  test('a persistent 429 surfaces as isError (retries exhausted)', async () => {
-    setTavilyRetryForTesting([0, 0])
-    let calls = 0
+  test('works without any API key (web_fetch no longer needs TAVILY_API_KEY)', async () => {
+    let called = false
     mock.method(globalThis, 'fetch', async () => {
-      calls += 1
-      return new Response('rate limited', { status: 429 })
+      called = true
+      return new Response('<html><body><p>free text</p></body></html>', { status: 200 })
     })
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/page'] })
-    assert.equal(result.isError, true)
-    assert.match(result.content, /HTTP 429/)
-    assert.equal(calls, TAVILY_RETRY_MAX + 1)
-  })
-
-  test('a network TypeError is retried then succeeds', async () => {
-    setTavilyRetryForTesting([0, 0])
-    let calls = 0
-    mock.method(globalThis, 'fetch', async () => {
-      calls += 1
-      if (calls === 1) throw new TypeError('fetch failed')
-      return new Response(
-        JSON.stringify({ results: [{ url: 'https://example.com/net', title: 'Net', content: 'ok' }], failed_results: [] }),
-        { status: 200 },
-      )
-    })
-    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/net'] })
+    const result = await executeWebFetch('', { urls: ['https://example.com'] })
     assert.equal(result.isError, undefined)
-    assert.match(result.content, /ok/)
-    assert.equal(calls, 2)
+    assert.match(result.content, /free text/)
+    assert.equal(called, true)
   })
 
-  test('a 400 is NOT retried (single attempt)', async () => {
-    setTavilyRetryForTesting([0, 0])
-    let calls = 0
-    mock.method(globalThis, 'fetch', async () => {
-      calls += 1
-      return new Response('bad request', { status: 400 })
+  test('marks a failed URL but keeps the others (partial failure)', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      const url = String(input)
+      if (url.includes('bad')) return new Response('nope', { status: 404 })
+      return new Response('<html><body><p>good page</p></body></html>', { status: 200 })
     })
+    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/good', 'https://example.com/bad'] })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /good page/)
+    assert.match(result.content, /https:\/\/example\.com\/bad/)
+    assert.match(result.content, /failed/)
+    assert.match(result.content, /HTTP 404/)
+  })
+
+  test('a single failed page surfaces as isError', async () => {
+    mock.method(globalThis, 'fetch', async () => new Response('oops', { status: 500 }))
     const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/page'] })
     assert.equal(result.isError, true)
-    assert.match(result.content, /HTTP 400/)
-    assert.equal(calls, 1, 'client errors must not be retried')
+    assert.match(result.content, /HTTP 500/)
+  })
+})
+
+describe('executeWebDownload', () => {
+  test('downloads a URL body into Blob and reports bytes/contentType', async () => {
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    let capturedUrl = ''
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      capturedUrl = String(input)
+      return new Response('file-body', { status: 200, headers: { 'content-type': 'text/plain' } })
+    })
+    const result = await executeWebDownload(makeContext({}), SELF_ID, { url: 'https://example.com/files/a.txt', blob_key: 'downloads/a.txt' })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /downloads\/a\.txt/)
+    assert.match(result.content, /9 bytes/)
+    assert.match(result.content, /text\/plain/)
+    assert.equal(capturedUrl, 'https://example.com/files/a.txt')
+    assert.equal(blob.blobMap.get('projects/eo-self/downloads/a.txt'), 'file-body')
+  })
+
+  test('defaults blob_key from the URL filename', async () => {
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mock.method(globalThis, 'fetch', async () => new Response('x', { status: 200 }))
+    const result = await executeWebDownload(makeContext({}), SELF_ID, { url: 'https://example.com/path/pic.png' })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /pic\.png/)
+    assert.equal(blob.blobMap.has('projects/eo-self/pic.png'), true)
+  })
+
+  test('rejects missing/invalid/non-http URLs', async () => {
+    const noUrl = await executeWebDownload(makeContext({}), SELF_ID, {})
+    assert.equal(noUrl.isError, true)
+    assert.match(noUrl.content, /url/)
+
+    const notHttp = await executeWebDownload(makeContext({}), SELF_ID, { url: 'ftp://example.com/x' })
+    assert.equal(notHttp.isError, true)
+    assert.match(notHttp.content, /http\(s\)/)
+  })
+
+  test('blocks a private URL before any request (SSRF)', async () => {
+    let fetchCalled = false
+    mock.method(globalThis, 'fetch', async () => {
+      fetchCalled = true
+      return new Response('x', { status: 200 })
+    })
+    const result = await executeWebDownload(makeContext({}), SELF_ID, { url: 'http://127.0.0.1/secret' })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /blocked: private\/loopback URL/)
+    assert.equal(fetchCalled, false, 'no outbound request must reach a private URL')
+  })
+
+  test('returns isError on a non-200 response', async () => {
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mock.method(globalThis, 'fetch', async () => new Response('gone', { status: 404 }))
+    const result = await executeWebDownload(makeContext({}), SELF_ID, { url: 'https://example.com/missing' })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /HTTP 404/)
+    assert.equal(blob.blobMap.size, 0, 'nothing may be stored on failure')
+  })
+
+  test('returns isError when the download exceeds the 25MB cap', async () => {
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mock.method(globalThis, 'fetch', async () => {
+      const encoder = new TextEncoder()
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const chunk = encoder.encode('x'.repeat(1024 * 1024))
+          for (let i = 0; i < 26; i += 1) controller.enqueue(chunk)
+          controller.close()
+        },
+      })
+      return new Response(body, { status: 200 })
+    })
+    const result = await executeWebDownload(makeContext({}), SELF_ID, { url: 'https://example.com/big.bin' })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /25MB/)
+    assert.equal(blob.blobMap.size, 0, 'oversized body must never be stored')
+  })
+
+  test('returns isError when fetch throws (network failure)', async () => {
+    mock.method(globalThis, 'fetch', async () => {
+      throw new Error('socket hang up')
+    })
+    const result = await executeWebDownload(makeContext({}), SELF_ID, { url: 'https://example.com/page' })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /socket hang up/)
   })
 })
 

@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import {
   blobDeleteTool,
   blobEditTool,
+  blobReadTool,
   blobWriteTool,
   deleteBlobKey,
   injectBlobStoreForTesting,
@@ -157,5 +158,54 @@ describe('blob write/edit tools', () => {
     const result = await blobDeleteTool(makeContext({}), SELF_ID, { key: 'notes.md' })
     assert.equal(result.isError, undefined)
     assert.equal(blob.blobMap.has('projects/eo-self/notes.md'), false)
+  })
+})
+
+describe('blob_read media support (asMedia)', () => {
+  test('default (no asMedia) still reads text and clamps to 8000 chars', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/a.png': 'not-really-an-image' })
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'a.png' })
+    assert.equal(result.isError, undefined)
+    assert.equal(result.content, 'not-really-an-image')
+    assert.equal(result.media, undefined, 'no asMedia → no media array')
+  })
+
+  test('asMedia returns a base64 image_url for an image extension', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/photo.png': 'fake-png-bytes' })
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'photo.png', asMedia: true })
+    assert.equal(result.isError, undefined)
+    assert.equal(result.content, '')
+    const media = result.media
+    assert.ok(media && media.length === 1, 'asMedia must return one media part')
+    assert.equal(media[0]?.type, 'image_url')
+    assert.match(media[0]?.image_url.url ?? '', /^data:image\/png;base64,/)
+  })
+
+  test('asMedia falls back to text for a non-image key', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/notes.md': 'hello' })
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'notes.md', asMedia: true })
+    assert.equal(result.isError, undefined)
+    assert.equal(result.content, 'hello')
+    assert.equal(result.media, undefined, 'non-image key never gets a media array')
+  })
+
+  test('asMedia on a missing key is still an error', async () => {
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'nope.png', asMedia: true })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /not found/)
+  })
+
+  test('asMedia returns a readable text fallback when the stored string is huge (beyond 4MB)', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/big.png': 'x'.repeat(8 * 1024 * 1024) })
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'big.png', asMedia: true })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /4MB/)
+    assert.equal(result.media, undefined)
   })
 })

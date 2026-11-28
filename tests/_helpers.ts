@@ -195,10 +195,17 @@ export interface MockBlobStore extends BlobStore {
 /** Strong-consistency Blob fake: text-only, prefix-listable. */
 export function makeMockBlobStore(initial: Record<string, string> = {}): MockBlobStore {
   const blobMap = new Map<string, string>(Object.entries(initial))
+  /** Mirror the real SDK's binary writes by decoding bytes back to text. */
+  const toText = (value: string | ArrayBuffer | Blob | ReadableStream): string => {
+    if (typeof value === 'string') return value
+    if (value instanceof Uint8Array) return new TextDecoder().decode(value)
+    if (value instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(value))
+    return ''
+  }
   return {
     get: async (key) => (blobMap.has(key) ? blobMap.get(key) : null),
     set: async (key, value) => {
-      blobMap.set(key, typeof value === 'string' ? value : '')
+      blobMap.set(key, toText(value))
     },
     setJSON: async (key, value) => {
       blobMap.set(key, JSON.stringify(value))

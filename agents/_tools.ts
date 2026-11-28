@@ -5,10 +5,15 @@
  * (diary_append — timestamped append; diary_read / diary_search — opt-in
  * recall), chatlog retrieval tools (chatlog_search / chatlog_read — the
  * complete, never-compacted conversation archive), workspace tools
- * (sandbox-backed, auto-mirrored to Blob) and the Tavily web_search/web_fetch executors.
+ * (sandbox-backed, auto-mirrored to Blob), the Tavily web_search executor and
+ * the EdgeOne-native web_fetch / web_download executors.
  * A pure-text heartbeat never calls any of them, so it stays sandbox-free.
  */
-import { envString, type MakersContext } from './_shared.ts'
+import {
+  MAX_IMAGE_BYTES,
+  envString,
+  type MakersContext,
+} from './_shared.ts'
 import type { LlmToolDef, ToolRunner } from './_llm.ts'
 import {
   blobDeleteTool,
@@ -18,6 +23,9 @@ import {
   blobReadTool,
   blobToSandboxTool,
   blobWriteTool,
+  bytesToBase64,
+  clampDataUrlToMaxBytes,
+  imageMimeFromKey,
 } from './_blob-tools.ts'
 import {
   ensureWorkspace,
@@ -29,7 +37,7 @@ import {
   workspaceRoot,
   writeWorkspaceFile,
 } from './_workspace-tools.ts'
-import { executeWebFetch, executeWebSearch } from './_tavily.ts'
+import { executeWebDownload, executeWebFetch, executeWebSearch } from './_tavily.ts'
 import { buildMcpTools, cachedMcpClients, discoverMcpClients } from './_mcp.ts'
 import {
   appendDailyLog,
@@ -63,12 +71,15 @@ export interface ToolContext {
 /**
  * Result of one tool execution. `declined` / `declineReason` are set ONLY by
  * `decline_response` — the LLM loop reads them to end the turn without text.
+ * `media` carries optional multimodal image parts (blob_read/workspace_read
+ * `asMedia`) that the LLM loop composes into a content array for the next round.
  */
 export interface ToolResult {
   content: string
   isError?: boolean
   declined?: boolean
   declineReason?: string
+  media?: { type: 'image_url'; image_url: { url: string } }[]
 }
 
 /** One registry entry: `run` returns a `ToolResult` (decline-aware). */
@@ -117,8 +128,11 @@ const BLOB_TOOLS: Array<{
 }> = [
   {
     name: 'blob_read',
-    description: 'Read a persisted text file by key. Agent-global keys start with "memory/"; other keys are scoped to this conversation.',
-    parameters: { key: stringSchema('Blob key to read') },
+    description: 'Read a persisted text file by key. Agent-global keys start with "memory/"; other keys are scoped to this conversation. 传 asMedia:true 时，图片类 key（png/jpg/gif/webp 扩展名）返回 OpenAI 多模态 image_url 数据（≤4MB）；非图片 key 忽略该参数仍返回文本。',
+    parameters: {
+      key: stringSchema('Blob key to read'),
+      asMedia: { type: 'boolean', description: 'Optional; true returns image blobs as multimodal image_url content (default false = plain text)' },
+    },
     run: (tc, args) => blobReadTool(tc.context, tc.conversationId, args),
   },
   {
@@ -362,14 +376,28 @@ const WORKSPACE_TOOLS: Array<{
   },
   {
     name: 'workspace_read',
-    description: 'Read one UTF-8 source file from the workspace using a relative path.',
-    parameters: { path: stringSchema('Relative path in the workspace') },
+    description: 'Read one UTF-8 source file from the workspace using a relative path. 传 asMedia:true 时，图片类路径（png/jpg/gif/webp）返回 OpenAI 多模态 image_url 数据（≤4MB），否则回退文本。',
+    parameters: {
+      path: stringSchema('Relative path in the workspace'),
+      asMedia: { type: 'boolean', description: 'Optional; true returns image files as multimodal image_url content (default false = plain text)' },
+    },
     run: async (tc, args) => {
       try {
         const path = typeof args.path === 'string' ? args.path : ''
         if (!path) return { content: 'workspace_read requires "path".', isError: true }
+        const asMedia = args.asMedia === true
         const root = await ensureWorkspace(tc.context, tc.conversationId)
         const file = await readWorkspaceFile(tc.context, tc.conversationId, root, path)
+        if (asMedia) {
+          const mime = imageMimeFromKey(path)
+          if (mime !== null) {
+            const bytes = new TextEncoder().encode(file.content)
+            const base64 = bytesToBase64(bytes)
+            const url = clampDataUrlToMaxBytes(`data:${mime};base64,${base64}`, MAX_IMAGE_BYTES)
+            if (url !== null) return { content: '', media: [{ type: 'image_url', image_url: { url } }] }
+            return { content: `File '${path}' is an image over ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB — read it to the sandbox instead.`, isError: true }
+          }
+        }
         return { content: JSON.stringify(file) }
       } catch (error) {
         return { content: error instanceof Error ? error.message : String(error), isError: true }
@@ -454,12 +482,22 @@ const SEARCH_TOOL: { name: string; description: string; parameters: Record<strin
 
 const FETCH_TOOL: ToolEntry = {
   name: 'web_fetch',
-  description: '抓取网页正文内容（Tavily extract），输入 url 列表，返回每页标题+正文片段。需要 TAVILY_API_KEY。适合需要网页正文/特定页面的场景；web_search 适合找链接列表。',
+  description: '抓取网页正文内容（直接 fetch 页面 + 本地剥标签，不再需要 TAVILY_API_KEY），输入 url 列表，返回每页标题+正文片段。适合需要网页正文/特定页面的场景；web_search 适合找链接列表。',
   parameters: {
     urls: { type: 'array', description: '1-5 个要抓取的 URL（字符串数组，必填）', items: { type: 'string' } },
     max_chars: { type: 'number', description: '每页正文最多返回字符数（100-8000，默认 3000）' },
   },
-  run: (tc, args) => executeWebFetch(envString(tc.context, 'TAVILY_API_KEY'), args),
+  run: (tc, args) => executeWebFetch('', args),
+}
+
+const DOWNLOAD_TOOL: ToolEntry = {
+  name: 'web_download',
+  description: '下载一个 http(s) URL 的文件并存入 Blob（SSRF 防护，拒绝私有/内网地址；单文件 ≤25MB；超时 30s）。返回 blob_key、字节数、contentType。',
+  parameters: {
+    url: stringSchema('要下载的 http(s) URL（必填）'),
+    blob_key: optionalString('存入 Blob 的 key（可选，默认按 URL 文件名生成）'),
+  },
+  run: (tc, args) => executeWebDownload(tc.context, tc.conversationId, args),
 }
 
 /**
@@ -497,6 +535,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
     ...CHATLOG_TOOLS,
     SEARCH_TOOL,
     FETCH_TOOL,
+    DOWNLOAD_TOOL,
     DECLINE_TOOL,
   ]
   // MCP tools: merged from the per-instance cache (warmed by `buildToolsAsync`

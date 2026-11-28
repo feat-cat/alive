@@ -6,7 +6,7 @@
 import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
+import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, toolResultContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
 import { gatewayEnv, makeContext } from './_helpers.ts'
 
 /** Instant retries for the test suite: retries still happen, but never sleep. */
@@ -120,6 +120,74 @@ function toolCallsResponse(...calls: Array<{ name: string; arguments: unknown }>
 
 const context = makeContext({ env: gatewayEnv() })
 const tools = [{ name: 'echo', description: 'echo args back', parameters: {} }]
+
+describe('toolResultContent (blob_read asMedia → multimodal tool result)', () => {
+  test('composes a media array when the tool returns image parts', () => {
+    const out = toolResultContent({
+      content: '',
+      media: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }],
+    })
+    assert.ok(Array.isArray(out))
+    assert.deepEqual(out, [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }])
+  })
+
+  test('text is kept first when present alongside media', () => {
+    const out = toolResultContent({
+      content: '看图',
+      media: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }],
+    })
+    assert.ok(Array.isArray(out))
+    assert.deepEqual(out, [
+      { type: 'text', text: '看图' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } },
+    ])
+  })
+
+  test('an errored result stays plain text (media dropped)', () => {
+    const out = toolResultContent({
+      content: 'boom',
+      isError: true,
+      media: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }],
+    })
+    assert.equal(out, 'boom')
+  })
+
+  test('a media-bearing tool result is fed back to the next round as a content array', async () => {
+    const bodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = []
+    let calls = 0
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      calls += 1
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as { messages: Array<{ role: string; content: unknown }> })
+      if (calls === 1) {
+        return new Response(JSON.stringify(toolCallsResponse({ name: 'echo', arguments: '{}' })), { status: 200 })
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '看到图片了。' } }] }),
+        { status: 200 },
+      )
+    })
+
+    const result = await chatCompletion({
+      context,
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: '读取图片' }],
+      tools,
+      toolRunner: async () => ({
+        content: '',
+        media: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }],
+      }),
+      maxTurns: 3,
+    })
+    assert.equal(result.text, '看到图片了。')
+
+    // The second request's last message (role:'tool') carries the content array.
+    const second = bodies[1]?.messages
+    const toolRow = [...(second ?? [])].reverse().find((m) => m.role === 'tool')
+    assert.ok(toolRow, 'a tool row must exist in the second request')
+    assert.ok(Array.isArray(toolRow?.content))
+    assert.deepEqual(toolRow?.content, [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }])
+  })
+})
 
 describe('chatCompletion tool abort checkpoints (P2-1)', () => {
   test('throws AbortError before running tools when the signal is already aborted', async () => {

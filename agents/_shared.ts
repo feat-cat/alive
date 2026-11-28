@@ -68,6 +68,14 @@ export const TOOL_RESULT_CONTEXT_BUDGET = 32_000
  */
 export const CHAT_TIMEOUT_MESSAGE = '这条请求跑太久了，请重新发一次。'
 
+/**
+ * Max decoded size per image sent to the gateway (4MB — a base64 string of
+ * ~5.6M chars). Shared by chat's user-image validation and the media read
+ * paths (blob_read / workspace_read `asMedia`) so every image carrier obeys
+ * the same limit.
+ */
+export const MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
 export interface Env {
   AI_GATEWAY_API_KEY?: string
   AI_GATEWAY_BASE_URL?: string
