@@ -33,7 +33,8 @@ function llmTextResponse(content: string): unknown {
 function mockGateway(...payloads: unknown[]): { calls: number } {
   let index = 0
   const counter = { calls: 0 }
-  mock.method(globalThis, 'fetch', async () => {
+  mock.method(globalThis, 'fetch', async (input: unknown) => {
+    if (String(input).startsWith('https://api.anysearch.com')) return anySearchResults()
     counter.calls += 1
     const payload = payloads[Math.min(index, payloads.length - 1)]
     index += 1
@@ -43,6 +44,33 @@ function mockGateway(...payloads: unknown[]): { calls: number } {
     })
   })
   return counter
+}
+
+/**
+ * Canned AnySearch `/v1/search` response. web_search is the only tool that
+ * fires this request; tests route it out of the gateway mock so tool rounds
+ * still produce a valid result without counting as an LLM call.
+ */
+function anySearchResults(): Response {
+  return new Response(
+    JSON.stringify({
+      data: {
+        results: [{ title: 'Mock Result', url: 'https://example.com', content: 'mock search result' }],
+        metadata: { total_results: 1 },
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  )
+}
+
+/**
+ * True when a mocked fetch call is the web_search tool's AnySearch request.
+ * The gateway mocks below must short-circuit these (returning `anySearchResults`)
+ * so they never consume a gateway payload, increment `fetchCalls`, or leak a
+ * `{ query, max_results }` body into the `bodies` capture used by assertions.
+ */
+function isAnySearchCall(input: unknown): boolean {
+  return String(input).startsWith('https://api.anysearch.com')
 }
 
 afterEach(() => {
@@ -337,7 +365,8 @@ describe('POST /chat', () => {
     const encoder = new TextEncoder()
     const toolArgs = JSON.stringify({ query: 'x' })
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       const stream = (chunks: unknown[]) => {
         const body = new ReadableStream<Uint8Array>({
@@ -427,7 +456,8 @@ describe('POST /chat', () => {
     injectBlobStoreForTesting(blob)
     const toolArgs = JSON.stringify({ query: 'x' })
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       if (fetchCalls === 1) {
         return new Response(
@@ -488,7 +518,8 @@ describe('POST /chat', () => {
     const webPart1 = webArgs.slice(0, 10)
     const webPart2 = webArgs.slice(10)
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       if (fetchCalls === 1) {
         // Round 1: the model streams tool_calls deltas (arguments split across
@@ -563,7 +594,8 @@ describe('POST /chat', () => {
       return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       // Round 1: half a sentence + a tool call. Round 2: half a sentence + a
       // tool call. Round 3: the model answers in WORDS — the final round has no
@@ -623,7 +655,8 @@ describe('POST /chat', () => {
       return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       // Rounds 1-2: pure tool calls with zero prose. Round 3: the final round
       // withholds tools, so the model answers in words — no neutral note.
@@ -664,7 +697,8 @@ describe('POST /chat', () => {
       return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       if (fetchCalls === 1) {
         // Round 1: the model says half a sentence AND asks for a tool.
@@ -698,7 +732,8 @@ describe('POST /chat', () => {
     const store = makeMockStore()
     const toolArgs = JSON.stringify({ query: 'x' })
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       if (fetchCalls === 1) {
         return new Response(
@@ -786,7 +821,8 @@ describe('POST /chat', () => {
     const store = makeMockStore()
     const toolArgs = JSON.stringify({ query: 'x' })
     let fetchCalls = 0
-    mock.method(globalThis, 'fetch', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      if (isAnySearchCall(input)) return anySearchResults()
       fetchCalls += 1
       // Rounds 1-2: pure tool calls with zero prose. Round 3: the final round
       // withholds tools, so the model answers in words — the reply is the text.
@@ -1162,6 +1198,7 @@ describe('POST /chat', () => {
     let fetchCalls = 0
     const bodies: Array<Record<string, unknown>> = []
     mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (isAnySearchCall(_input)) return anySearchResults()
       fetchCalls += 1
       if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
       if (fetchCalls < 32) return stream([toolCallDelta])
@@ -1215,6 +1252,7 @@ describe('POST /chat', () => {
     let fetchCalls = 0
     const bodies: Array<Record<string, unknown>> = []
     mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (isAnySearchCall(_input)) return anySearchResults()
       fetchCalls += 1
       if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
       if (fetchCalls === 1) return stream([fiveToolDelta])

@@ -1,22 +1,20 @@
 /**
- * Tavily web search + EdgeOne-native web fetch/download executors, ported
+ * AnySearch web search + EdgeOne-native web fetch/download executors, ported
  * from easyclaw core/tools/web-search.ts.
  *
- * web_search still calls the Tavily API (`/search`); web_fetch now fetches the
- * page directly with EdgeOne's runtime fetch and strips tags locally, so it no
- * longer needs TAVILY_API_KEY; web_download saves a file into Blob.
+ * web_search calls the AnySearch anonymous API (`/v1/search`) — no API key
+ * needed; web_fetch fetches the page directly with EdgeOne's runtime fetch and
+ * strips tags locally; web_download saves a file into Blob.
  *
- * Unlike the original they never touch the filesystem or process.env: the API
- * key is passed in by the caller (which reads it from `context.env.TAVILY_API_KEY`
- * via `envString`). Failures never throw: they come back as `{ isError: true }`
- * tool results.
+ * Unlike the original they never touch the filesystem or process.env. Failures
+ * never throw: they come back as `{ isError: true }` tool results.
  */
 import { type MakersContext } from './_shared.ts'
 import { getBlobStore, normalizeBlobKey, scopedBlobKey } from './_blob-tools.ts'
 
 export type ToolResult = { content: string; isError?: boolean }
 
-const TAVILY_SEARCH_URL = 'https://api.tavily.com/search'
+const ANYSEARCH_SEARCH_URL = 'https://api.anysearch.com/v1/search'
 const REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_RESULTS = 5
 const MAX_RESULTS_LIMIT = 20
@@ -43,24 +41,24 @@ const SEARCH_TOPICS = ['general', 'news'] as const
 const TIME_RANGES = ['day', 'week', 'month', 'year'] as const
 
 /* ------------------------------------------------------------------ */
-/* Lightweight retry for transient Tavily failures (429 / 5xx / net)   */
+/* Lightweight retry for transient AnySearch failures (429 / 5xx / net) */
 /* ------------------------------------------------------------------ */
 
-/** Maximum retries for a single Tavily request (one attempt + up to 2 retries). */
-export const TAVILY_RETRY_MAX = 2
+/** Maximum retries for a single AnySearch request (one attempt + up to 2 retries). */
+export const WEB_RETRY_MAX = 2
 
 /** Fixed backoff schedule (ms) between retries, indexed by the retry ordinal. */
-export const TAVILY_RETRY_BACKOFF_MS = [500, 1000] as const
+export const WEB_RETRY_BACKOFF_MS = [500, 1000] as const
 
 /** Test seam: replace the active backoff (e.g. `[0, 0]`) so the suite never sleeps. */
-let activeTavilyBackoff: readonly number[] = TAVILY_RETRY_BACKOFF_MS
+let activeWebBackoff: readonly number[] = WEB_RETRY_BACKOFF_MS
 
-export function setTavilyRetryForTesting(backoffMs: readonly number[] | null): void {
-  activeTavilyBackoff = backoffMs ?? TAVILY_RETRY_BACKOFF_MS
+export function setWebRetryForTesting(backoffMs: readonly number[] | null): void {
+  activeWebBackoff = backoffMs ?? WEB_RETRY_BACKOFF_MS
 }
 
 /** True when an HTTP status is worth retrying (transient). 400/401/403 never retry. */
-function isRetryableTavilyStatus(status: number): boolean {
+function isRetryableWebStatus(status: number): boolean {
   return status === 429 || status === 500 || status === 502 || status === 503 || status === 504
 }
 
@@ -70,7 +68,7 @@ function isRetryableNetworkError(error: unknown): boolean {
   return error instanceof TypeError
 }
 
-async function waitForTavilyRetry(ms: number): Promise<void> {
+async function waitForWebRetry(ms: number): Promise<void> {
   if (ms <= 0) return
   await new Promise<void>((resolve) => {
     setTimeout(resolve, ms)
@@ -79,32 +77,32 @@ async function waitForTavilyRetry(ms: number): Promise<void> {
 
 /**
  * Run a single fetch attempt with a per-attempt wall-clock timeout, retrying
- * transient failures (429/5xx/network TypeError) up to `TAVILY_RETRY_MAX` times
+ * transient failures (429/5xx/network TypeError) up to `WEB_RETRY_MAX` times
  * with the configured backoff. Non-retryable statuses (400/401/403/…) return
  * immediately. On retryable exhaustion the last thrown error is rethrown.
  */
-async function tavilyFetch(url: string, init: RequestInit): Promise<Response> {
+async function webFetch(url: string, init: RequestInit): Promise<Response> {
   let lastError: unknown = null
   for (let attemptIndex = 0; ; attemptIndex += 1) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     try {
       const response = await fetch(url, { ...init, signal: controller.signal })
-      if (response.ok || !isRetryableTavilyStatus(response.status) || attemptIndex >= TAVILY_RETRY_MAX) {
+      if (response.ok || !isRetryableWebStatus(response.status) || attemptIndex >= WEB_RETRY_MAX) {
         return response
       }
-      lastError = new Error(`Tavily HTTP ${response.status}`)
+      lastError = new Error(`AnySearch HTTP ${response.status}`)
     } catch (error) {
       // A per-attempt timeout aborts with an AbortError — surface it immediately
       // (not retried); a genuine network TypeError is retried.
       if (error instanceof Error && error.name === 'AbortError') throw error
-      if (!isRetryableNetworkError(error) || attemptIndex >= TAVILY_RETRY_MAX) throw error
+      if (!isRetryableNetworkError(error) || attemptIndex >= WEB_RETRY_MAX) throw error
       lastError = error
     } finally {
       clearTimeout(timer)
     }
-    const delay = activeTavilyBackoff[attemptIndex] ?? activeTavilyBackoff[activeTavilyBackoff.length - 1] ?? 0
-    await waitForTavilyRetry(delay)
+    const delay = activeWebBackoff[attemptIndex] ?? activeWebBackoff[activeWebBackoff.length - 1] ?? 0
+    await waitForWebRetry(delay)
   }
 }
 
@@ -158,15 +156,17 @@ export function isPrivateUrl(url: string): boolean {
   return false
 }
 
-interface TavilySearchResponse {
-  results?: Array<{
-    title?: string
-    url?: string
-    content?: string
-    score?: number
-    published_date?: string
-  }>
-  images?: Array<{ url?: string }>
+/** AnySearch `/v1/search` response shape: `{ data: { results, metadata } }`. */
+interface AnySearchResponse {
+  data?: {
+    results?: Array<{
+      title?: string
+      url?: string
+      snippet?: string
+      content?: string
+    }>
+    metadata?: { total_results?: number }
+  }
 }
 
 function stringListOrError(value: unknown, argName: string): { ok: true; list: string[] | undefined } | { ok: false; message: string } {
@@ -199,8 +199,8 @@ function truncateText(text: string, maxChars: number): string {
   return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars)}…` : trimmed
 }
 
-function formatSearchResults(query: string, payload: TavilySearchResponse, includeImages: boolean): string {
-  const results = (payload.results ?? []).filter((r) => r && typeof r.url === 'string')
+function formatSearchResults(query: string, payload: AnySearchResponse): string {
+  const results = (payload.data?.results ?? []).filter((r) => r && typeof r.url === 'string')
   if (results.length === 0) return `No results found for "${query}".`
   const lines: string[] = [`Web search results for "${query}":`, '']
   results.forEach((result, index) => {
@@ -208,27 +208,18 @@ function formatSearchResults(query: string, payload: TavilySearchResponse, inclu
       ? result.title.trim()
       : result.url ?? '(untitled)'
     lines.push(`${index + 1}. [${title}](${result.url})`)
-    if (typeof result.content === 'string' && result.content.trim().length > 0) {
-      lines.push(`   ${result.content.trim()}`)
-    }
-    if (typeof result.published_date === 'string' && result.published_date.trim().length > 0) {
-      lines.push(`   Published: ${result.published_date.trim()}`)
+    // AnySearch results carry both `snippet` and `content`; prefer the longer
+    // body (`content`) when present, otherwise fall back to the snippet.
+    const bodyText = (result.content ?? result.snippet ?? '').trim()
+    if (bodyText.length > 0) {
+      lines.push(`   ${bodyText}`)
     }
   })
-  if (includeImages) {
-    const imageUrls = (payload.images ?? [])
-      .map((image) => (image && typeof image.url === 'string' ? image.url : null))
-      .filter((url): url is string => url !== null)
-    if (imageUrls.length > 0) {
-      lines.push('', 'Related images:')
-      for (const url of imageUrls) lines.push(`- ${url}`)
-    }
-  }
   return lines.join('\n')
 }
 
 /* ------------------------------------------------------------------ */
-/* Native-fetch page extraction (no Tavily /extract)                   */
+/* Native-fetch page extraction                                       */
 /* ------------------------------------------------------------------ */
 
 /**
@@ -309,7 +300,7 @@ function extractTitle(html: string): string | null {
   return decodeHtmlEntities(stripRemainingTags(match[1])).trim() || null
 }
 
-export async function executeWebSearch(apiKey: string, args: Record<string, unknown>): Promise<ToolResult> {
+export async function executeWebSearch(_apiKey: string, args: Record<string, unknown>): Promise<ToolResult> {
   try {
     const query = typeof args.query === 'string' ? args.query.trim() : ''
     if (!query) return { content: 'Tool "web_search" requires a non-empty "query" argument.', isError: true }
@@ -348,29 +339,17 @@ export async function executeWebSearch(apiKey: string, args: Record<string, unkn
     if (!includeDomains.ok) return { content: includeDomains.message, isError: true }
     const excludeDomains = stringListOrError(args.exclude_domains, 'exclude_domains')
     if (!excludeDomains.ok) return { content: excludeDomains.message, isError: true }
-    const includeImages = args.include_images === true
 
-    const key = apiKey.trim()
-    if (!key) {
-      return { content: 'Web search is not configured. Set TAVILY_API_KEY in project environment variables.', isError: true }
-    }
-
+    // AnySearch anonymous search — no API key needed. The legacy
+    // params above are still validated (bad combinations are rejected at the
+    // tool boundary) but only `query` + `max_results` are sent on the wire.
     const body: Record<string, unknown> = { query, max_results: maxResults }
-    if (depth.value !== undefined) body.search_depth = depth.value
-    if (topic.value !== undefined) body.topic = topic.value
-    if (timeRange.value !== undefined) body.time_range = timeRange.value
-    if (typeof args.start_date === 'string') body.start_date = args.start_date
-    if (typeof args.end_date === 'string') body.end_date = args.end_date
-    if (includeDomains.list !== undefined) body.include_domains = includeDomains.list
-    if (excludeDomains.list !== undefined) body.exclude_domains = excludeDomains.list
-    if (args.include_images !== undefined) body.include_images = includeImages
 
     let response: Response
     try {
-      response = await tavilyFetch(TAVILY_SEARCH_URL, {
+      response = await webFetch(ANYSEARCH_SEARCH_URL, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
@@ -391,8 +370,8 @@ export async function executeWebSearch(apiKey: string, args: Record<string, unkn
       }
     }
 
-    const payload = (await response.json()) as TavilySearchResponse
-    return { content: formatSearchResults(query, payload, includeImages) }
+    const payload = (await response.json()) as AnySearchResponse
+    return { content: formatSearchResults(query, payload) }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { content: `Error executing tool "web_search": ${message}`, isError: true }
@@ -401,7 +380,7 @@ export async function executeWebSearch(apiKey: string, args: Record<string, unkn
 
 /**
  * Fetch up to 5 public URLs directly with EdgeOne's runtime fetch and strip the
- * HTML to text locally — no TAVILY_API_KEY needed. SSRF guard is retained.
+ * HTML to text locally — no API key needed. SSRF guard is retained.
  */
 export async function executeWebFetch(_apiKey: string, args: Record<string, unknown>): Promise<ToolResult> {
   try {

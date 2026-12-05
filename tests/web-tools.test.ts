@@ -1,6 +1,7 @@
 /**
- * Tests for the Tavily executors (_tavily.ts): web_search validation
- * (notably the mutually-exclusive time filters) and the web_fetch extract tool.
+ * Tests for the web executors (_web.ts): web_search (AnySearch anonymous
+ * endpoint — no API key needed; notably the mutually-exclusive time filters)
+ * and the web_fetch extract tool.
  *
  * `globalThis.fetch` is mocked per test and restored in `afterEach` — no
  * network dependency, mirroring the rest of the suite.
@@ -8,17 +9,32 @@
 import { afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { executeWebDownload, executeWebFetch, executeWebSearch, isPrivateUrl, setTavilyRetryForTesting } from '../agents/_tavily.ts'
+import { executeWebDownload, executeWebFetch, executeWebSearch, isPrivateUrl, setWebRetryForTesting } from '../agents/_web.ts'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
 import { SELF_ID } from '../agents/_shared.ts'
 import { makeContext, makeMockBlobStore } from './_helpers.ts'
 
-const API_KEY = 'test-tavily-key'
+const API_KEY = 'test-api-key'
+
+/** A canned AnySearch `/v1/search` success response (the anonymous shape). */
+function anySearchResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      data: {
+        results: [
+          { title: 'AnySearch Docs', url: 'https://anysearch.com/docs', snippet: 'snippet text', content: 'full content text' },
+        ],
+        metadata: { total_results: 1 },
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  )
+}
 
 afterEach(() => {
   mock.restoreAll()
   injectBlobStoreForTesting(null)
-  setTavilyRetryForTesting([0, 0])
+  setWebRetryForTesting([0, 0])
 })
 
 describe('executeWebSearch time filters', () => {
@@ -32,18 +48,85 @@ describe('executeWebSearch time filters', () => {
     assert.match(endOnly.content, /mutually exclusive/)
   })
 
-  test('accepts time_range alone or start/end dates alone (validation passes before the empty-key check)', async () => {
-    // Empty API key stops execution before any fetch, so these only exercise
-    // the time-filter validation: they must NOT hit the mutual-exclusion guard.
+  test('accepts time_range alone or start/end dates alone and still searches (validation passes)', async () => {
+    // No API key is needed anymore — a valid time-filter combo passes validation
+    // and the request goes out to AnySearch (mocked below).
+    mock.method(globalThis, 'fetch', async () => anySearchResponse())
+
     const rangeOnly = await executeWebSearch('', { query: 'x', time_range: 'day' })
-    assert.equal(rangeOnly.isError, true)
-    assert.match(rangeOnly.content, /not configured/)
+    assert.equal(rangeOnly.isError, undefined)
     assert.ok(!rangeOnly.content.includes('mutually exclusive'), 'time_range alone is not a mutual-exclusion error')
 
     const datesOnly = await executeWebSearch('', { query: 'x', start_date: '2026-09-01', end_date: '2026-09-30' })
-    assert.equal(datesOnly.isError, true)
-    assert.match(datesOnly.content, /not configured/)
+    assert.equal(datesOnly.isError, undefined)
     assert.ok(!datesOnly.content.includes('mutually exclusive'), 'dates alone are not a mutual-exclusion error')
+  })
+})
+
+describe('executeWebSearch via AnySearch (anonymous, no key)', () => {
+  test('works without any API key and posts the AnySearch request shape', async () => {
+    const captured: { url: string; body: Record<string, unknown> } = { url: '', body: {} }
+    mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+      captured.url = String(input)
+      if (init?.body) captured.body = JSON.parse(String(init.body)) as Record<string, unknown>
+      return anySearchResponse()
+    })
+
+    const result = await executeWebSearch('', { query: 'hello world', max_results: 3 })
+    assert.equal(result.isError, undefined)
+    assert.equal(captured.url, 'https://api.anysearch.com/v1/search')
+    assert.deepEqual(captured.body, { query: 'hello world', max_results: 3 })
+  })
+
+  test('parses data.results[] title/url/content into the formatted output', async () => {
+    mock.method(globalThis, 'fetch', async () => anySearchResponse())
+    const result = await executeWebSearch('', { query: 'x' })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /Web search results for "x":/)
+    assert.match(result.content, /AnySearch Docs/)
+    assert.match(result.content, /https:\/\/anysearch\.com\/docs/)
+    // content is preferred over snippet in the body text.
+    assert.match(result.content, /full content text/)
+  })
+
+  test('falls back to snippet when content is missing', async () => {
+    mock.method(globalThis, 'fetch', async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            results: [{ title: 'T', url: 'https://example.com/x', snippet: 'only a snippet' }],
+            metadata: { total_results: 1 },
+          },
+        }),
+        { status: 200 },
+      ))
+    const result = await executeWebSearch('', { query: 'x' })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /only a snippet/)
+  })
+
+  test('reports an empty result set', async () => {
+    mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ data: { results: [], metadata: { total_results: 0 } } }), { status: 200 }))
+    const result = await executeWebSearch('', { query: 'x' })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /No results found for "x"/)
+  })
+
+  test('returns isError on a non-200 response', async () => {
+    mock.method(globalThis, 'fetch', async () => new Response('bad gateway', { status: 502, statusText: 'Bad Gateway' }))
+    const result = await executeWebSearch('', { query: 'x' })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /HTTP 502/)
+  })
+
+  test('returns isError when fetch throws (network failure)', async () => {
+    mock.method(globalThis, 'fetch', async () => {
+      throw new Error('socket hang up')
+    })
+    const result = await executeWebSearch('', { query: 'x' })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /socket hang up/)
   })
 })
 
@@ -113,7 +196,7 @@ describe('executeWebFetch input validation', () => {
 })
 
 describe('executeWebFetch native fetch + local extraction', () => {
-  test('fetches the page directly and strips tags to text (no Tavily call)', async () => {
+  test('fetches the page directly and strips tags to text', async () => {
     const captured: { url: string; init: RequestInit } = { url: '', init: {} }
     mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
       captured.url = String(input)
@@ -148,7 +231,7 @@ describe('executeWebFetch native fetch + local extraction', () => {
     assert.ok(result.content.length < 200, 'content beyond max_chars must be cut off')
   })
 
-  test('works without any API key (web_fetch no longer needs TAVILY_API_KEY)', async () => {
+  test('works without any API key', async () => {
     let called = false
     mock.method(globalThis, 'fetch', async () => {
       called = true
@@ -295,7 +378,7 @@ describe('isPrivateUrl (H3 SSRF guard)', () => {
 
   test('allows public hosts', () => {
     assert.equal(isPrivateUrl('https://example.com/page'), false)
-    assert.equal(isPrivateUrl('https://api.tavily.com/search'), false)
+    assert.equal(isPrivateUrl('https://example.com/search'), false)
   })
 
   test('executeWebFetch blocks a private URL before any request is made', async () => {

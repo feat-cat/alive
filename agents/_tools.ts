@@ -5,13 +5,12 @@
  * (diary_append — timestamped append; diary_read / diary_search — opt-in
  * recall), chatlog retrieval tools (chatlog_search / chatlog_read — the
  * complete, never-compacted conversation archive), workspace tools
- * (sandbox-backed, auto-mirrored to Blob), the Tavily web_search executor and
+ * (sandbox-backed, auto-mirrored to Blob), the AnySearch web_search executor and
  * the EdgeOne-native web_fetch / web_download executors.
  * A pure-text heartbeat never calls any of them, so it stays sandbox-free.
  */
 import {
   MAX_IMAGE_BYTES,
-  envString,
   type MakersContext,
 } from './_shared.ts'
 import type { LlmToolDef, ToolRunner } from './_llm.ts'
@@ -37,7 +36,7 @@ import {
   workspaceRoot,
   writeWorkspaceFile,
 } from './_workspace-tools.ts'
-import { executeWebDownload, executeWebFetch, executeWebSearch } from './_tavily.ts'
+import { executeWebDownload, executeWebFetch, executeWebSearch } from './_web.ts'
 import { buildMcpTools, cachedMcpClients, discoverMcpClients } from './_mcp.ts'
 import {
   appendDailyLog,
@@ -467,7 +466,7 @@ const WORKSPACE_TOOLS: Array<{
 
 const SEARCH_TOOL: { name: string; description: string; parameters: Record<string, unknown>; run: (tc: ToolContext, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }> } = {
   name: 'web_search',
-  description: 'Search the web via Tavily. Returns titled result snippets. Requires TAVILY_API_KEY. 时间过滤：time_range（day/week/month/year）与 start_date/end_date 互斥，只能二选一；不传则不限定时间。',
+  description: 'Search the web via AnySearch (anonymous, no API key needed). Returns titled result snippets. 时间过滤：time_range（day/week/month/year）与 start_date/end_date 互斥，只能二选一；不传则不限定时间。',
   parameters: {
     query: stringSchema('Search query'),
     max_results: { type: 'number', description: 'Max results 1-20 (default 5)' },
@@ -477,12 +476,12 @@ const SEARCH_TOOL: { name: string; description: string; parameters: Record<strin
     start_date: { type: 'string', description: 'YYYY-MM-DD（使用 start_date/end_date 时不要再传 time_range，二者互斥）' },
     end_date: { type: 'string', description: 'YYYY-MM-DD（使用 start_date/end_date 时不要再传 time_range，二者互斥）' },
   },
-  run: (tc, args) => executeWebSearch(envString(tc.context, 'TAVILY_API_KEY'), args),
+  run: (tc, args) => executeWebSearch('', args),
 }
 
 const FETCH_TOOL: ToolEntry = {
   name: 'web_fetch',
-  description: '抓取网页正文内容（直接 fetch 页面 + 本地剥标签，不再需要 TAVILY_API_KEY），输入 url 列表，返回每页标题+正文片段。适合需要网页正文/特定页面的场景；web_search 适合找链接列表。',
+  description: '抓取网页正文内容（直接 fetch 页面 + 本地剥标签，无需 API key），输入 url 列表，返回每页标题+正文片段。适合需要网页正文/特定页面的场景；web_search 适合找链接列表。',
   parameters: {
     urls: { type: 'array', description: '1-5 个要抓取的 URL（字符串数组，必填）', items: { type: 'string' } },
     max_chars: { type: 'number', description: '每页正文最多返回字符数（100-8000，默认 3000）' },

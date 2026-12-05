@@ -80,7 +80,6 @@ export interface Env {
   AI_GATEWAY_API_KEY?: string
   AI_GATEWAY_BASE_URL?: string
   AI_GATEWAY_MODEL?: string
-  TAVILY_API_KEY?: string
   [key: string]: string | undefined
 }
 

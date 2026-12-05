@@ -70,7 +70,7 @@ alive/
 │   ├── _blob-tools.ts      # Blob strong-consistency persistence + blob_* tools
 │   ├── _workspace-tools.ts # sandbox workspace tools (write-through mirror to Blob)
 │   ├── _apply-patch.ts     # "Begin Patch" envelope parser/apply (pure logic)
-│   ├── _tavily.ts          # web_search + web_fetch (Tavily) executors
+│   ├── _web.ts          # web_search + web_fetch executors
 │   ├── _tools.ts           # heartbeat full tool registry (blob + diary + chatlog + workspace + search + fetch)
 │   ├── heartbeat.ts        # POST /heartbeat (the only main entry, free-form)
 │   ├── heartbeat-check.ts  # GET /heartbeat-check (manual heartbeat diagnostics)
@@ -171,7 +171,6 @@ If you have production `.md` chatlog data you want to keep:
 | `AI_GATEWAY_API_KEY` | Yes               | AI Gateway key (auto-injected by Makers CLI)    |
 | `AI_GATEWAY_BASE_URL`| Yes               | AI Gateway base URL (auto-injected)             |
 | `AI_GATEWAY_MODEL`   | No                | Model name, default `@makers/deepseek-v4-flash`. Optional `[1m]`/`[256k]` context-window marker (auto-compact trigger; stripped before it is sent as `model`) and/or `:none\|:low\|:medium\|:high\|:max` suffix controlling `reasoning_effort` (`:none` disables thinking; the suffix is stripped too). Both may combine in any order, e.g. `@makers/deepseek-v4.1-flash[1m]:low`. Without a window marker the default context window is 256k |
-| `TAVILY_API_KEY`     | No (for web_search / web_fetch)| Tavily Web Search / Extract API key, set via `env set`    |
 | `ALIVE_TZ`           | No                | IANA timezone for the wall clock shown to the AI (e.g. `Asia/Shanghai`); unset = function-local timezone. EdgeOne Functions run in UTC, so for Beijing time set `ALIVE_TZ=Asia/Shanghai` |
 | `ALIVE_AUTH_TOKEN`   | No                | Optional bearer token; when set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>`. Unset = open (local dev) |
 
@@ -202,11 +201,11 @@ curl https://<your-deployed-domain>/history?days=30 -H 'authorization: Bearer <t
 
 ## Web tools (web_search / web_fetch)
 
-Both tools need `TAVILY_API_KEY` (read from `context.env`, never `process.env`) and never throw — failures come back as `{ isError: true }` tool results.
+The web tools never throw — failures come back as `{ isError: true }` tool results. None of them needs an API key anymore.
 
-- **`web_search`** — Tavily `/search`. Finds link lists (titled snippets) for a query. Parameters: `query` (required), `max_results` (1-20, default 5), `search_depth` (`basic`/`advanced`), `topic` (`general`/`news`), and optional time filters.
+- **`web_search`** — AnySearch `/v1/search` (anonymous, no key). Finds link lists (titled snippets) for a query. Parameters: `query` (required), `max_results` (1-20, default 5), `search_depth` (`basic`/`advanced`), `topic` (`general`/`news`), and optional time filters.
   **Time filters are mutually exclusive:** `time_range` (`day`/`week`/`month`/`year`) cannot be combined with `start_date`/`end_date` (both `YYYY-MM-DD`). Pass **at most one** of them; omit all three to leave the time unconstrained. The model is told this in the tool schema, and the executor rejects combined filters as an error.
-- **`web_fetch`** — Tavily `/extract`. Fetches full page **body text** for specific URLs (title + content snippet per page). Parameters: `urls` (required, array of 1-5 URL strings), `max_chars` (per-page content cap, 100-8000, default 3000). Failed URLs are listed per-URL so you know exactly which page failed. Use it when you need a page's actual content; `web_search` is for finding the links in the first place.
+- **`web_fetch`** — EdgeOne-native fetch + local HTML-to-text. Fetches full page **body text** for specific URLs (title + content snippet per page). Parameters: `urls` (required, array of 1-5 URL strings), `max_chars` (per-page content cap, 100-8000, default 3000). Failed URLs are listed per-URL so you know exactly which page failed. Use it when you need a page's actual content; `web_search` is for finding the links in the first place.
 
 ## Chat streaming (SSE, typewriter effect)
 
@@ -312,10 +311,11 @@ streaming path and the JSON (`?stream=false`) path.
 3. **Set environment variables**
 
    ```bash
-   edgeone makers env set TAVILY_API_KEY <your-key>
+   edgeone makers env set ALIVE_TZ Asia/Shanghai   # optional
    ```
 
    `AI_GATEWAY_*` is declared in `.env.example` and auto-injected at deploy time.
+   The web tools need no API key (`web_search` uses the anonymous AnySearch API).
 
 4. **Deploy**
 

@@ -69,7 +69,7 @@ alive/
 │   ├── _blob-tools.ts      # Blob 强一致持久化 + blob_* 工具
 │   ├── _workspace-tools.ts # 沙箱 workspace 工具（写入即镜像 Blob）
 │   ├── _apply-patch.ts     # "Begin Patch" 信封解析与应用（纯逻辑）
-│   ├── _tavily.ts          # web_search + web_fetch（Tavily）执行器
+│   ├── _web.ts          # web_search + web_fetch 执行器
 │   ├── _tools.ts           # heartbeat 完整工具注册表（blob + diary + chatlog + workspace + search + fetch）
 │   ├── heartbeat.ts        # POST /heartbeat（唯一主入口，AI 自由发挥）
 │   ├── heartbeat-check.ts  # GET /heartbeat-check（手动触发一次 heartbeat 的诊断端点）
@@ -145,7 +145,6 @@ alive/
 | `AI_GATEWAY_API_KEY`  | 是                    | AI Gateway 密钥（Makers CLI 部署时自动注入） |
 | `AI_GATEWAY_BASE_URL` | 是                    | AI Gateway base URL（自动注入）              |
 | `AI_GATEWAY_MODEL`    | 否                    | 模型名，默认 `@makers/deepseek-v4-flash`；可加 `[1m]`/`[256k]` 上下文窗口标记（自动压缩依据；会先剥掉，绝不发给网关）和/或 `:none\|:low\|:medium\|:high\|:max` 思考强度后缀（`:none` 关闭思考；后缀会先剥掉，`model` 字段只发去掉后缀的名字）。未配 `[1m]` 时上下文窗口默认 256k |
-| `TAVILY_API_KEY`      | 否（web_search / web_fetch 需要） | Tavily Web Search / Extract API 密钥，需手动 `env set` |
 | `ALIVE_TZ`            | 否                    | 喂给 AI 的墙钟所用 IANA 时区（如 `Asia/Shanghai`）；不设置 = 函数本地时区。EdgeOne Functions 运行在 UTC，需要北京时间时设 `ALIVE_TZ=Asia/Shanghai` |
 | `ALIVE_AUTH_TOKEN`    | 否                    | 可选 Bearer Token；设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`。不设置则全部开放（本地开发默认） |
 
@@ -168,11 +167,11 @@ curl https://<你的部署域名>/history?days=30 -H 'authorization: Bearer <tok
 
 ## Web 工具（web_search / web_fetch）
 
-两个工具都需要 `TAVILY_API_KEY`（从 `context.env` 读取，绝不读 `process.env`），且永远不抛异常——失败一律以 `{ isError: true }` 工具结果返回。
+三个 Web 工具都**不需要任何 API key**，且永远不抛异常——失败一律以 `{ isError: true }` 工具结果返回。
 
-- **`web_search`**——Tavily `/search`，按关键词找**链接列表**（带标题的摘要片段）。参数：`query`（必填）、`max_results`（1-20，默认 5）、`search_depth`（`basic`/`advanced`）、`topic`（`general`/`news`），以及可选的时间过滤。
+- **`web_search`**——AnySearch `/v1/search`（匿名接口，无 key），按关键词找**链接列表**（带标题的摘要片段）。参数：`query`（必填）、`max_results`（1-20，默认 5）、`search_depth`（`basic`/`advanced`）、`topic`（`general`/`news`），以及可选的时间过滤。
   **时间过滤互斥**：`time_range`（`day`/`week`/`month`/`year`）不能与 `start_date`/`end_date`（均为 `YYYY-MM-DD`）同时传。三者最多只传一个；都不传则时间不加限定。这一点已写进工具 schema 让模型知晓，执行器也会把"同时传了多个时间过滤"当成错误拒绝。
-- **`web_fetch`**——Tavily `/extract`，抓取指定 URL 的**网页正文**（每页返回标题 + 正文片段）。参数：`urls`（必填，1-5 个 URL 的字符串数组）、`max_chars`（每页正文最多返回字符数，100-8000，默认 3000）。失败的 URL 会逐条标注，让你明确知道是哪一页没抓到。需要某一页的实际正文时用它；`web_search` 负责先找到链接。
+- **`web_fetch`**——EdgeOne 原生 fetch + 本地剥标签，抓取指定 URL 的**网页正文**（每页返回标题 + 正文片段）。参数：`urls`（必填，1-5 个 URL 的字符串数组）、`max_chars`（每页正文最多返回字符数，100-8000，默认 3000）。失败的 URL 会逐条标注，让你明确知道是哪一页没抓到。需要某一页的实际正文时用它；`web_search` 负责先找到链接。
 
 ## Chat 流式（SSE 打字机效果）
 
@@ -230,10 +229,11 @@ curl -N -X POST https://<你的部署域名>/chat -H 'content-type: application/
 3. **设置环境变量**
 
    ```bash
-   edgeone makers env set TAVILY_API_KEY <你的key>
+   edgeone makers env set ALIVE_TZ Asia/Shanghai   # 可选
    ```
 
    `AI_GATEWAY_*` 已在 `.env.example` 中声明，部署时由 CLI 自动注入，无需手动设置。
+   Web 工具无需任何 key（web_search 走 AnySearch 匿名接口）。
 
 4. **部署**
 
