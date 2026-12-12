@@ -170,10 +170,9 @@ export async function applyDndGet(context: MakersContext): Promise<{ content: st
  * is consulted (plan B; message prefixes are never parsed). `timer` and
  * `heartbeat` map directly; anything else / missing defaults to `user`.
  *
- * This is the PURE body parser. Trust enforcement (S-1) happens in
- * `resolveRequestSource`, which additionally requires the shared
- * `x-source-token` header to match `ALIVE_SOURCE_TOKEN` before admitting
- * `timer`/`heartbeat` when that secret is configured.
+ * This is the PURE body parser. `resolveRequestSource` uses it as-is — the
+ * endpoint trusts the body `source` field directly (no shared-secret layer;
+ * this is a self-hosted project where the anti-forgery token added little).
  */
 export function sourceFromBody(body: unknown): DndSource {
   if (body && typeof body === 'object' && !Array.isArray(body)) {
@@ -184,49 +183,14 @@ export function sourceFromBody(body: unknown): DndSource {
 }
 
 /**
- * S-1: the shared secret that vouches for a machine-originated `source`
- * (`timer`/`heartbeat` from cf-mcp). Read from `context.env.ALIVE_SOURCE_TOKEN`.
+ * Endpoint-facing source resolution: body `source` decides directly.
+ * `timer`/`heartbeat` in the body are trusted as-is; anything else / missing
+ * defaults to `user`. No header/secret check — the DND judgment keys ONLY on
+ * the body field (S-1 source-token layer was removed for this self-hosted
+ * project; MCP_AUTH_TOKEN / ALIVE_AUTH_TOKEN still guard the endpoints).
  */
-export function sourceToken(context: MakersContext): string {
-  const value = context.env?.ALIVE_SOURCE_TOKEN
-  return typeof value === 'string' ? value.trim() : ''
-}
-
-/**
- * True when the request carries a valid source token. The header is read
- * case-insensitively (`x-source-token`), matching the cf-mcp sender; values are
- * compared exactly (case-sensitive). Unset/empty secret always fails — callers
- * then fall back to the legacy "trust the body" behavior for local dev.
- */
-export function hasValidSourceToken(context: MakersContext): boolean {
-  const expected = sourceToken(context)
-  if (!expected) return false
-  const headers = context.request?.headers
-  const headerValue = headers && typeof headers === 'object'
-    ? (headers['x-source-token'] ?? headers['X-Source-Token'])
-    : undefined
-  const provided = Array.isArray(headerValue) ? String(headerValue[0] ?? '') : typeof headerValue === 'string' ? headerValue : ''
-  return provided.trim() === expected
-}
-
-/**
- * Endpoint-facing source resolution (S-1 trust model).
- *
- * - `ALIVE_SOURCE_TOKEN` NOT configured (local dev / legacy): `sourceFromBody`
- *   decides — `timer`/`heartbeat` in the body are trusted as-is.
- * - `ALIVE_SOURCE_TOKEN` configured (production): `timer`/`heartbeat` are only
- *   admitted when the request also carries `x-source-token` equal to the
- *   secret; otherwise the source is downgraded to `user`. This stops a bearer-
- *   token-holder (or an unauthenticated public caller, see ALIVE_AUTH_TOKEN)
- *   from spoofing `heartbeat`/`timer` to bypass DND or burn LLM spend.
- */
-export function resolveRequestSource(context: MakersContext, body: unknown): DndSource {
-  const raw = sourceFromBody(body)
-  if (raw === 'user') return 'user'
-  const expected = sourceToken(context)
-  if (!expected) return raw // no token configured: legacy dev behavior, trust the body
-  if (hasValidSourceToken(context)) return raw
-  return 'user'
+export function resolveRequestSource(_context: MakersContext, body: unknown): DndSource {
+  return sourceFromBody(body)
 }
 
 /** True when the given source is currently blocked by an active DND window. */

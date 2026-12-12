@@ -147,7 +147,6 @@ alive/
 | `AI_GATEWAY_MODEL`    | 否                    | 模型名，默认 `@makers/deepseek-v4-flash`；可加 `[1m]`/`[256k]` 上下文窗口标记（自动压缩依据；会先剥掉，绝不发给网关）和/或 `:none\|:low\|:medium\|:high\|:max` 思考强度后缀（`:none` 关闭思考；后缀会先剥掉，`model` 字段只发去掉后缀的名字）。未配 `[1m]` 时上下文窗口默认 256k |
 | `ALIVE_TZ`            | 否                    | 喂给 AI 的墙钟所用 IANA 时区（如 `Asia/Shanghai`）；不设置 = 函数本地时区。EdgeOne Functions 运行在 UTC，需要北京时间时设 `ALIVE_TZ=Asia/Shanghai` |
 | `ALIVE_AUTH_TOKEN`    | 否                    | 可选 Bearer Token；设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`。不设置则全部开放（本地开发默认）。**公开部署必须设置** |
-| `ALIVE_SOURCE_TOKEN`  | 否                    | 与 cf-mcp 的 `SOURCE_TOKEN` 配对的共享密钥。设置后 `/chat` 只有在请求携带匹配的 `x-source-token` 头时才承认 `source: timer\|heartbeat`（S-1 DND 信任模型）。不设置 = 旧行为（信任 body 的 source 字段） |
 
 > 除 `ALIVE_TZ` 外，代码只从 `context.env`（经 `envString`）读取环境变量；`ALIVE_TZ` 由 `readTimeZone()` 从 `process.env` 读取（EdgeOne Functions 的 Node 运行时会把 `env set` 的值暴露在 `process.env`）。
 
@@ -157,13 +156,7 @@ alive/
 
 > **公开部署告警：** `/history` 与 `chatlog_*` 工具读取**完整归档**，包括 assistant 记录的 `reasoningContent`（DeepSeek 思考过程）——即 AI 的私有内心独白。若在没有 `ALIVE_AUTH_TOKEN` 的情况下部署到公网，**任何匿名访客都能读取 agent 的私密思考与全部对话历史**。这是新增的暴露面（heartbeat + 归档 + 思考）。任何公开部署都必须：设置 `ALIVE_AUTH_TOKEN`、在函数前加网关级认证，或删除 `edgeone.json` 中的 `schedules` 条目（让 agent 不被无人值守地唤醒）。
 
-> **`ALIVE_AUTH_TOKEN` 同时堵住 source 伪造：** 没有它，匿名访客可以向 `/chat` POST `{ "source": "heartbeat" }` 强制触发一次 heartbeat LLM 回合，或 `{ "source": "timer" }` 绕过免打扰。配合 `ALIVE_SOURCE_TOKEN`（见下）后，机器来源（timer/heartbeat）额外被钉死在 cf-mcp——即使 bearer token 泄露或被省掉，也无法再伪造这两个来源。
-
-## 可选 Source-Token 信任（S-1）
-
-`ALIVE_SOURCE_TOKEN` 是一个共享密钥，需要同时在 cf-mcp 侧配置为它的 `SOURCE_TOKEN` secret。设置后，`/chat` 只有在请求同时携带匹配的 `x-source-token` 请求头时才承认 body 里的 `source: timer|heartbeat`；否则一律按 `user` 处理（不绕过免打扰、不触发 heartbeat）。cf-mcp 配置了 `SOURCE_TOKEN` 时会自动带上这个头。
-
-**凡是在公网部署且使用 cf-mcp 的 timer/heartbeat，必须配置 `ALIVE_SOURCE_TOKEN`。** 两个密钥都配好后，只有持有 `SOURCE_TOKEN` 的 cf-mcp 才能触发 heartbeat/timer 类消息。不配置 = 旧行为：直接信任 body 的 `source` 字段——本地开发方便，公网下不安全。
+> **`ALIVE_AUTH_TOKEN` 同时堵住 source 伪造：** 没有它，匿名访客可以向 `/chat` POST `{ "source": "heartbeat" }` 强制触发一次 heartbeat LLM 回合，或 `{ "source": "timer" }` 绕过免打扰。机器来源（timer/heartbeat）直接信任 body 的 `source` 字段，公网部署务必把它放在 `ALIVE_AUTH_TOKEN`（或网关级认证）后面。
 
 `/heartbeat` **刻意不做鉴权**：EdgeOne schedules 触发唤醒时不会携带 token，若在这里要求鉴权会静默掐断自主循环。代价是公开的 `/heartbeat` 可以被任何人 POST——成本仍然有界（免费版下每天一次唤醒；纯思考回合几乎不碰沙箱），但确实允许任何人触发一次 LLM 调用。`/heartbeat-check` 遵循同样的规则：它是手动诊断触发（GET，跑一次完整 heartbeat），为了手动 curl 无需 token 验证，也保持公开。若要彻底关闭它们，请删除 `edgeone.json` 中的 `schedules` 条目（agent 将不再被唤醒），或在函数前再加网关级认证。
 

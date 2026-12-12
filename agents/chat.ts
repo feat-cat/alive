@@ -1075,15 +1075,14 @@ export async function onRequest(context: any): Promise<Response> {
     const images = validateImages(imagesValue(ctx))
     if (!message.trim() && images.length === 0) throw new Error('message is required and must not be empty.')
     const conversationId = resolveConversationId(ctx, SELF_ID)
-    // DND gate (plan B — ONLY the body `source` field decides, S-1 trust-gated):
-    // a blocked source (user/heartbeat/timer) is persisted into context but NOT
-    // answered now — no LLM call, no stream. cf-mcp only checks res.ok, so a 200
-    // JSON acknowledgement is the correct swallow-and-confirm shape.
+    // DND gate (plan B — ONLY the body `source` field decides): a blocked
+    // source (user/heartbeat/timer) is persisted into context but NOT answered
+    // now — no LLM call, no stream. cf-mcp only checks res.ok, so a 200 JSON
+    // acknowledgement is the correct swallow-and-confirm shape.
     //
-    // S-1 trust model: when ALIVE_SOURCE_TOKEN is configured, `timer`/`heartbeat`
-    // in the body are only admitted if the request also carries a matching
-    // `x-source-token`; otherwise they downgrade to `user` (no DND bypass, no
-    // spoofed heartbeat). Unconfigured = legacy behavior (body is trusted).
+    // The body `source` is trusted directly — the S-1 source-token layer was
+    // removed (self-hosted project; ALIVE_AUTH_TOKEN/MCP_AUTH_TOKEN still guard
+    // the endpoints). `timer`/`heartbeat` map as-is, everything else is `user`.
     const source = resolveRequestSource(ctx, ctx.request?.body)
     if (await isSourceBlocked(ctx, source)) {
       await persistBlockedMessage(ctx, conversationId, message, images, source)

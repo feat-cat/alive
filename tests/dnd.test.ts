@@ -2,7 +2,9 @@
  * Tests for the DND (免打扰) feature:
  *  - `dnd_set` / `dnd_clear` / `dnd_get` tool logic and window semantics
  *    (default full-block, 12h cap, expiresAt validation),
- *  - source classification from the request body (`sourceFromBody`, plan B),
+ *  - source classification from the request body (`sourceFromBody` /
+ *    `resolveRequestSource`, plan B — the body `source` field is trusted
+ *    directly; the S-1 source-token layer was removed),
  *  - `/chat` gate: a blocked source is persisted but NOT answered (no LLM),
  *  - turn-active / queue keys moved into the `_internal/` zone.
  *
@@ -132,41 +134,25 @@ describe('sourceFromBody (plan B: body.source only)', () => {
   })
 })
 
-describe('resolveRequestSource (S-1 source trust model)', () => {
-  test('no ALIVE_SOURCE_TOKEN configured: body source is trusted (legacy/dev)', () => {
+describe('resolveRequestSource (body source trusted directly)', () => {
+  test('timer and heartbeat in the body are trusted as-is', () => {
     const context = makeContext({ env: {} })
     assert.equal(resolveRequestSource(context, { source: 'heartbeat' }), 'heartbeat')
     assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
-    assert.equal(resolveRequestSource(context, { source: 'user' }), 'user')
   })
-  test('token configured + correct x-source-token header: source admitted', () => {
-    const context = makeContext({
-      env: { ALIVE_SOURCE_TOKEN: 'shhh' },
-      headers: { 'x-source-token': 'shhh' },
-    })
+  test('missing / other / non-object defaults to user', () => {
+    const context = makeContext({ env: {} })
+    assert.equal(resolveRequestSource(context, {}), 'user')
+    assert.equal(resolveRequestSource(context, { source: 'unknown' }), 'user')
+    assert.equal(resolveRequestSource(context, { message: 'hi' }), 'user')
+    assert.equal(resolveRequestSource(context, undefined), 'user')
+  })
+  test('request headers are ignored (source-token layer removed)', () => {
+    // A leftover x-source-token header changes nothing — the S-1 verification
+    // was removed for this self-hosted project.
+    const context = makeContext({ headers: { 'x-source-token': 'whatever' } })
     assert.equal(resolveRequestSource(context, { source: 'heartbeat' }), 'heartbeat')
     assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
-    assert.equal(resolveRequestSource(context, { source: 'user' }), 'user')
-  })
-  test('token configured + missing/wrong header: downgraded to user', () => {
-    const noHeader = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' } })
-    assert.equal(resolveRequestSource(noHeader, { source: 'heartbeat' }), 'user')
-    assert.equal(resolveRequestSource(noHeader, { source: 'timer' }), 'user')
-
-    const wrongHeader = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' }, headers: { 'x-source-token': 'nope' } })
-    assert.equal(resolveRequestSource(wrongHeader, { source: 'heartbeat' }), 'user')
-    assert.equal(resolveRequestSource(wrongHeader, { source: 'timer' }), 'user')
-  })
-  test('header match is exact (case-sensitive) and header names are case-insensitive', () => {
-    const context = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' }, headers: { 'X-Source-Token': 'shhh' } })
-    assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
-    const upper = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' }, headers: { 'x-source-token': 'SHHH' } })
-    assert.equal(resolveRequestSource(upper, { source: 'timer' }), 'user')
-  })
-  test('user source passes through regardless of the token', () => {
-    const context = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' } })
-    assert.equal(resolveRequestSource(context, { source: 'user' }), 'user')
-    assert.equal(resolveRequestSource(context, { message: 'hi' }), 'user')
   })
 })
 
@@ -294,50 +280,7 @@ describe('/chat DND gate', () => {
     assert.equal((users[0]?.metadata as Record<string, unknown>)?.dndBlocked, true)
   })
 
-  test('S-1: with ALIVE_SOURCE_TOKEN, a missing token header downgrades spoofed heartbeat to user', async () => {
-    const store = makeMockStore()
-    const blob = makeMockBlobStore()
-    seedDnd(blob, ['heartbeat', 'user', 'timer']) // full block
-    injectBlobStoreForTesting(blob)
-    const gateway = mockGateway(llmTextResponse('在的'))
-
-    // Spoofed heartbeat with NO x-source-token → downgraded to user → blocked
-    // by the full-block DND (persisted, no LLM, no runHeartbeat).
-    const res = await chatOnRequest(makeContext({
-      store,
-      env: { ...gatewayEnv(), ALIVE_SOURCE_TOKEN: 'shhh' } as Env,
-      body: { message: '[system: heartbeat] 唤醒', source: 'heartbeat' },
-    }))
-
-    assert.equal(res.status, 200)
-    const body = await res.json() as Record<string, unknown>
-    assert.equal(body.dnd, 'blocked')
-    assert.equal(body.source, 'user', 'spoofed heartbeat must downgrade to user')
-    assert.equal(gateway.calls, 0, 'no LLM call (blocked) and no heartbeat turn')
-  })
-
-  test('S-1: with ALIVE_SOURCE_TOKEN, a valid x-source-token admits the heartbeat', async () => {
-    const store = makeMockStore()
-    const blob = makeMockBlobStore()
-    seedDnd(blob, ['timer']) // heartbeat NOT blocked
-    injectBlobStoreForTesting(blob)
-    // Heartbeat path calls the gateway internally; stub a text-only reply.
-    const gateway = mockGateway(llmTextResponse('heartbeat done'))
-
-    const res = await chatOnRequest(makeContext({
-      store,
-      env: { ...gatewayEnv(), ALIVE_SOURCE_TOKEN: 'shhh' } as Env,
-      headers: { 'x-source-token': 'shhh' },
-      body: { message: '[system: heartbeat] 唤醒', source: 'heartbeat' },
-    }))
-
-    assert.equal(res.status, 200)
-    const body = await res.json() as Record<string, unknown>
-    assert.ok(body.text !== undefined, 'a heartbeat turn ran (text present)')
-    assert.notEqual(body.dnd, 'blocked')
-  })
-
-  test('S-1: without ALIVE_SOURCE_TOKEN the body source is trusted (legacy/dev)', async () => {
+  test('a heartbeat body source is trusted directly and runs a heartbeat turn', async () => {
     const store = makeMockStore()
     const blob = makeMockBlobStore()
     seedDnd(blob, ['timer']) // heartbeat NOT blocked
@@ -352,7 +295,7 @@ describe('/chat DND gate', () => {
 
     assert.equal(res.status, 200)
     const body = await res.json() as Record<string, unknown>
-    assert.ok(body.text !== undefined, 'a heartbeat turn ran without the token (legacy)')
+    assert.ok(body.text !== undefined, 'a heartbeat turn ran from the body source')
     assert.notEqual(body.dnd, 'blocked')
   })
 
