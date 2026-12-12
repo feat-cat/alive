@@ -134,16 +134,18 @@ export const DECISION_SYSTEM = [
  * (no diary, no wandering).
  */
 const REPLY_USER_TRIGGER_OPENING =
-  '（heartbeat 醒来）有人刚给你发过消息还没等到回复——现在就回他。像聊天一样说话，不用写日记，不用闲逛。'
+  '有人刚给你发过消息还没等到回复——现在就回他。像聊天一样说话，不用写日记，不用闲逛。'
 
 /** Solitude trigger opening line (unchanged behaviour when nobody is waiting). */
-const SOLITUDE_TRIGGER_OPENING = '（heartbeat 醒来）此刻想做什么就做什么。'
+const SOLITUDE_TRIGGER_OPENING = '此刻想做什么就做什么。'
 
 /**
- * Build the heartbeat trigger message. In reply-user mode the opening line
- * switches to "answer the person waiting" and the closing guidance tells the
- * AI to talk rather than act alone; otherwise the existing solitude narrative
- * is preserved verbatim.
+ * Build the heartbeat trigger message. It mimics the cf-mcp inbound wire format
+ * (`[system: heartbeat]` + a `time:` line) so every wake reads the same way,
+ * then appends the mode-specific opening + closing guidance. In reply-user mode
+ * the opening line switches to "answer the person waiting" and the closing
+ * guidance tells the AI to talk rather than act alone; otherwise the existing
+ * solitude narrative is preserved.
  */
 function buildHeartbeatTrigger(state: AgentState, replyMode: boolean): string {
   const opening = replyMode ? REPLY_USER_TRIGGER_OPENING : SOLITUDE_TRIGGER_OPENING
@@ -151,12 +153,13 @@ function buildHeartbeatTrigger(state: AgentState, replyMode: boolean): string {
     ? '他还在等你的话。用聊天的方式回应，别一个人发呆，也别翻日记。'
     : '如果你的决定需要工具，直接调用它们。'
   return [
-    opening,
+    '[system: heartbeat]',
+    `time: ${nowIso()}`,
     '',
     '## 现状',
     `- 距上次活动：${timeAgo(state.lastActivityAt)}`,
     '',
-    guidance,
+    `${opening}${guidance}`,
   ].join('\n')
 }
 

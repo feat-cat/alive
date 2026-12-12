@@ -131,8 +131,8 @@ describe('POST /chat', () => {
     assert.equal(systemMessages.length, 1)
     assert.equal(messages[0]?.role, 'system')
     const system = messages[0]?.content ?? ''
-    assert.match(system, /\[system\]\[heartbeat\]/)
-    assert.match(system, /\[system\]\[compact\]/)
+    assert.match(system, /\[system: heartbeat\]/)
+    assert.match(system, /\[system: compact\]/)
     assert.match(system, /不是用户说的/)
     // The store gained the new user message + the assistant reply.
     assert.equal(store.messageLog.at(-1)?.role, 'assistant')
@@ -209,9 +209,9 @@ describe('POST /chat', () => {
     assert.match(system, /敢说破/)
     assert.match(system, /少用工具，多用好奇/)
     // Ordering: wall-clock persona first, then the conversation-mode section,
-    // then the [system]-marker history guidance.
+    // then the [system: …]-marker history guidance.
     assert.ok(system.indexOf('现在是') < system.indexOf('有人正在和你说话'))
-    assert.ok(system.indexOf('有人正在和你说话') < system.indexOf('[system]'))
+    assert.ok(system.indexOf('有人正在和你说话') < system.indexOf('[system: '))
   })
 
   test('chat registers the full tool set (blob + workspace + diary + chatlog + web_search)', async () => {

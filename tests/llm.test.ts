@@ -25,14 +25,14 @@ describe('withProviderMessageName (DeepSeek strict serde: messages[1] missing fi
   test('adds a role-derived name to user/assistant messages; system and tool pass through', () => {
     const messages: LlmMessage[] = [
       { role: 'system', content: 'system' },
-      { role: 'user', content: '[system][heartbeat] （heartbeat 醒来）此刻想做什么就做什么。' },
+      { role: 'user', content: '[system: heartbeat]\n（heartbeat 醒来）此刻想做什么就做什么。' },
       { role: 'assistant', content: 'assistant reply' },
       { role: 'tool', tool_call_id: 'call_1', name: 'workspace_write', content: 'ok' },
     ]
     const normalized = withProviderMessageName(messages)
     assert.deepEqual(normalized, [
       { role: 'system', content: 'system' },
-      { role: 'user', content: '[system][heartbeat] （heartbeat 醒来）此刻想做什么就做什么。', name: 'user' },
+      { role: 'user', content: '[system: heartbeat]\n（heartbeat 醒来）此刻想做什么就做什么。', name: 'user' },
       { role: 'assistant', content: 'assistant reply', name: 'assistant' },
       { role: 'tool', tool_call_id: 'call_1', name: 'workspace_write', content: 'ok' },
     ])
@@ -67,11 +67,11 @@ describe('withProviderMessageName (DeepSeek strict serde: messages[1] missing fi
 
   test('every upstream message has a name for non-system roles (DeepSeek V4 requirement)', async () => {
     // First heartbeat: system message + the just-persisted wake trigger only.
-    // loadMessages restores the trigger as { role:'user', content:'[system][heartbeat] ...' }
+    // loadMessages restores the trigger as { role:'user', content:'[system: heartbeat] ...' }
     // with NO name field — the exact shape the deployed DeepSeek gateway rejected.
     const messages: LlmMessage[] = [
       { role: 'system', content: 'persona + DECISION_SYSTEM' },
-      { role: 'user', content: '[system][heartbeat] （heartbeat 醒来）此刻想做什么就做什么。' },
+      { role: 'user', content: '[system: heartbeat]\n（heartbeat 醒来）此刻想做什么就做什么。' },
     ]
     const bodies: Array<Record<string, unknown>> = []
     mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {

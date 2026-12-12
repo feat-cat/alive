@@ -1129,9 +1129,10 @@ export async function onRequest(context: any): Promise<Response> {
  *
  * M-3: the row uses a dedicated `kind: 'dnd-blocked'` (store metadata AND
  * chatlog label) instead of `'user'`, so the merge detector never mistakes a
- * blocked message for a resend candidate and `loadMessages` renders it with the
- * `[system][dnd]` identity prefix. The role stays `'user'` so it still enters
- * the model context with the next user turn.
+ * blocked message for a resend candidate. `loadMessages` returns it VERBATIM —
+ * no identity prefix (the DND row reads like an ordinary incoming message on
+ * the next user turn). The role stays `'user'` so it still enters the model
+ * context with the next user turn.
  */
 async function persistBlockedMessage(
   context: MakersContext,

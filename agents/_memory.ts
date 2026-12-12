@@ -166,22 +166,22 @@ export async function getRecentMessages(context: MakersContext, conversationId: 
 }
 
 /**
- * System-prompt guidance explaining that [system]-prefixed history rows are
- * system-originated (heartbeat wake triggers, compact summaries, DND-blocked
- * messages), never the user. Injected after the persona block of heartbeat's
- * DECISION_SYSTEM and reused by chat so both endpoints share one explanation of
- * heartbeat/compact/DND identity. The marker matches the store prefix
- * `[system][heartbeat]` / `[system][compact]` / `[system][dnd]` (see
- * `withSystemIdentity`); the wire message from cf-mcp (`[system: heartbeat]` /
- * `[system: timer]`) is a different, inbound trigger format and is not
- * explained here.
+ * System-prompt guidance explaining that `[system: …]`-prefixed history rows
+ * are system-originated (heartbeat wake triggers, compact summaries, inbound
+ * timer messages), never the user. Injected after the persona block of
+ * heartbeat's DECISION_SYSTEM and reused by chat so both endpoints share one
+ * explanation of heartbeat/compact identity. The marker matches the store
+ * prefix `[system: heartbeat]` / `[system: compact]` (see `withSystemIdentity`)
+ * and the inbound wire format from cf-mcp (`[system: heartbeat]` /
+ * `[system: timer]`). DND-blocked rows carry NO prefix — they read like
+ * ordinary user messages on the next turn and need no explanation here.
  */
 export const SYSTEM_HISTORY_GUIDANCE = [
-  '历史消息里带 [system] 前缀的内容不是用户说的：',
-  '- [system][heartbeat] …  是你自己的心跳触发，由系统自动发起',
-  '- [system][dnd] …        是免打扰期间被拦下的消息，系统替你收下了',
-  '- [system][compact] …    是旧历史的压缩摘要',
-  '没有 [system] 前缀的消息才是真实的对话（用户、你的回复、工具调用）。',
+  '历史消息里带 [system: …] 前缀的内容不是用户说的：',
+  '- [system: heartbeat] …  是你自己的心跳触发，由系统自动发起',
+  '- [system: timer] …      是定时器触发的系统消息，由系统自动发起',
+  '- [system: compact] …    是旧历史的压缩摘要',
+  '没有 [system: …] 前缀的消息才是真实的对话（用户、你的回复、工具调用）。',
 ].join('\n')
 
 /**
@@ -234,7 +234,7 @@ async function getStoreMessageCount(context: MakersContext, conversationId: stri
  * (`{ role, content }`) in chronological order — not a clamped text blob. Each
  * stored message maps to its own entry, so the AI Gateway sees real turns
  * (user/assistant/tool, plus any compact `summary` message in place). System-
- * originated rows get a `[system][...]` identity prefix so the model never
+ * originated rows get a `[system: …]` identity prefix so the model never
  * mistakes a heartbeat trigger or a compact summary for real user speech. Empty
  * messages and `system` rows are skipped; store failures degrade to `[]`.
  *
@@ -338,17 +338,21 @@ function imageUserToText(parts: LlmContentPart[]): string {
 /**
  * Prefix a system-originated store row with an identity marker. A heartbeat
  * wake trigger keeps role 'user' and a compact summary keeps role 'assistant',
- * but both carry a `[system][...]` prefix so the model distinguishes auto-
- * generated history from real conversation. DND-blocked rows (M-3) keep role
- * 'user' but are marked `[system][dnd]` so the model sees they were intercepted
- * by the quiet switch, not spoken by the user. Ordinary user/assistant/tool
- * rows pass through unchanged.
+ * but both carry a `[system: …]` prefix (matching the inbound cf-mcp wire
+ * format) so the model distinguishes auto-generated history from real
+ * conversation. DND-blocked rows (M-3) keep role 'user' and are returned
+ * VERBATIM — no identity prefix — so on the next user turn the model reads
+ * them like ordinary incoming messages. Ordinary user/assistant/tool rows pass
+ * through unchanged. A row whose content already starts with a `[system: …]`
+ * header (a heartbeat wake trigger that embeds its own header, or a
+ * `[system: timer]` inbound row persisted verbatim) passes through unchanged —
+ * never double-prefixed.
  */
 function withSystemIdentity(message: StoreMessage, content: string): string {
+  if (content.startsWith('[system: ')) return content
   const kind = (message.metadata as { kind?: unknown } | undefined)?.kind
-  if (kind === 'heartbeat') return `[system][heartbeat] ${content}`
-  if (kind === 'dnd-blocked') return `[system][dnd] ${content}`
-  if (kind === 'summary') return `[system][compact] ${content}`
+  if (kind === 'heartbeat') return `[system: heartbeat]\n${content}`
+  if (kind === 'summary') return `[system: compact]\n${content}`
   return content
 }
 

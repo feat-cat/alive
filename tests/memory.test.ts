@@ -892,11 +892,11 @@ describe('loadMessages', () => {
     assert.deepEqual(messages, [
       { role: 'user', content: '你好' },
       { role: 'assistant', content: '在的' },
-      { role: 'assistant', content: '[system][compact] 折叠的旧历史摘要' },
+      { role: 'assistant', content: '[system: compact]\n折叠的旧历史摘要' },
     ])
   })
 
-  test('marks heartbeat triggers as [system][heartbeat] while keeping role user', async () => {
+  test('marks heartbeat triggers as [system: heartbeat] while keeping role user', async () => {
     const store = makeMockStore()
     store.addMessage(SELF_ID, {
       role: 'user',
@@ -907,18 +907,33 @@ describe('loadMessages', () => {
     const messages = await loadMessages(makeContext({ store }), SELF_ID)
 
     assert.deepEqual(messages, [
-      { role: 'user', content: '[system][heartbeat] （heartbeat 醒来）此刻想做什么就做什么。' },
+      { role: 'user', content: '[system: heartbeat]\n（heartbeat 醒来）此刻想做什么就做什么。' },
     ])
   })
 
-  test('marks compact summaries as [system][compact] while keeping role assistant', async () => {
+  test('marks compact summaries as [system: compact] while keeping role assistant', async () => {
     const store = makeMockStore()
     store.addMessage(SELF_ID, { role: 'assistant', content: '旧历史摘要。', metadata: { kind: 'summary' } })
 
     const messages = await loadMessages(makeContext({ store }), SELF_ID)
 
     assert.deepEqual(messages, [
-      { role: 'assistant', content: '[system][compact] 旧历史摘要。' },
+      { role: 'assistant', content: '[system: compact]\n旧历史摘要。' },
+    ])
+  })
+
+  test('leaves dnd-blocked rows unprefixed while keeping role user', async () => {
+    const store = makeMockStore()
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: '别理我（免打扰期间被拦下）',
+      metadata: { kind: 'dnd-blocked', source: 'user', dndBlocked: true },
+    })
+
+    const messages = await loadMessages(makeContext({ store }), SELF_ID)
+
+    assert.deepEqual(messages, [
+      { role: 'user', content: '别理我（免打扰期间被拦下）' },
     ])
   })
 
@@ -1110,7 +1125,7 @@ describe('appendChatlogRecord / chatlogBlobKey', () => {
     injectBlobStoreForTesting(blob)
     const context = makeContext({})
 
-    await appendChatlogRecord(context, { role: 'user', content: '（heartbeat 醒来）', kind: 'heartbeat', ts: '2026-09-11T12:00:00Z' })
+    await appendChatlogRecord(context, { role: 'user', content: '此刻想做什么就做什么', kind: 'heartbeat', ts: '2026-09-11T12:00:00Z' })
     await appendChatlogRecord(context, { role: 'assistant', content: '早期摘要', kind: 'summary', ts: '2026-09-11T12:01:00Z' })
     await appendChatlogRecord(context, { role: 'assistant', content: '[调用工具 web_search]', kind: 'tool', ts: '2026-09-11T12:02:00Z' })
 
@@ -1118,7 +1133,7 @@ describe('appendChatlogRecord / chatlogBlobKey', () => {
     assert.match(content, /"kind":"heartbeat"/)
     assert.match(content, /"kind":"summary"/)
     assert.match(content, /"kind":"tool"/)
-    assert.match(content, /"content":"（heartbeat 醒来）"/)
+    assert.match(content, /"content":"此刻想做什么就做什么"/)
   })
 
   test('stores assistant reasoningContent inside the JSON record', async () => {
@@ -1251,7 +1266,7 @@ describe('loadChatlogJSON', () => {
         JSON.stringify({ role: 'user', kind: 'user', content: '你好', ts: '2026-09-11T10:00:00Z' }),
         JSON.stringify({ role: 'assistant', kind: 'assistant', content: '在的', ts: '2026-09-11T10:01:00Z' }),
         JSON.stringify({ role: 'assistant', kind: 'tool', content: '[调用工具 web_search] 参数={}', ts: '2026-09-11T10:02:00Z' }),
-        JSON.stringify({ role: 'user', kind: 'heartbeat', content: '（heartbeat 醒来）', ts: '2026-09-11T10:03:00Z' }),
+        JSON.stringify({ role: 'user', kind: 'heartbeat', content: '此刻想做什么就做什么', ts: '2026-09-11T10:03:00Z' }),
         JSON.stringify({ role: 'assistant', kind: 'summary', content: '旧摘要', ts: '2026-09-11T10:04:00Z' }),
       ].join('\n'),
     })

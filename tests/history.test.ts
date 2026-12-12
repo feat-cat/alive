@@ -31,7 +31,7 @@ function chatlogToday(): Record<string, string> {
       JSON.stringify({ role: 'user', kind: 'user', content: '真实用户问题', ts: '2026-09-11T10:00:00Z' }),
       JSON.stringify({ role: 'assistant', kind: 'assistant', content: '真实回复', ts: '2026-09-11T10:01:00Z', reasoningContent: '思考：先分析再回答' }),
       JSON.stringify({ role: 'assistant', kind: 'tool', content: '[调用工具 web_search] 参数={"query":"x"}', ts: '2026-09-11T10:02:00Z' }),
-      JSON.stringify({ role: 'user', kind: 'heartbeat', content: '（heartbeat 醒来）此刻想做什么就做什么', ts: '2026-09-11T10:03:00Z' }),
+      JSON.stringify({ role: 'user', kind: 'heartbeat', content: '[system: heartbeat]\n此刻想做什么就做什么', ts: '2026-09-11T10:03:00Z' }),
       JSON.stringify({ role: 'assistant', kind: 'summary', content: '旧的记录摘要', ts: '2026-09-11T10:04:00Z' }),
     ].join('\n'),
   }

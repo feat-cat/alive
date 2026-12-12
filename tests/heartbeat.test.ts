@@ -487,19 +487,19 @@ describe('runHeartbeat', () => {
     // The wake trigger is its own user message (not a clamped context blob).
     const trigger = decision.messages.find((message) => message.role === 'user')
     assert.ok(trigger, 'decision request has a user (wake) message')
-    assert.match(trigger?.content ?? '', /heartbeat 醒来/)
+    assert.match(trigger?.content ?? '', /此刻想做什么就做什么/)
     // History entries are independent messages — an early log a ".slice(-15)"
     // window would have dropped is present.
     assert.ok(decision.messages.some((message) => message.role === 'assistant' && message.content === 'log-0'))
     assert.ok(decision.messages.some((message) => message.role === 'assistant' && message.content === 'log-29'))
     // The compact summary message is in place BEFORE the recent stream, with a
-    // [system][compact] identity prefix so the model does not read it as speech.
+    // [system: compact] identity prefix so the model does not read it as speech.
     const summaryIndex = decision.messages.findIndex((message) => message.content.includes('早先折叠进摘要的内容'))
     const log0Index = decision.messages.findIndex((message) => message.content === 'log-0')
     assert.ok(summaryIndex >= 0 && summaryIndex < log0Index)
-    assert.match(decision.messages[summaryIndex]?.content ?? '', /^\[system\]\[compact\] /)
-    // The wake trigger is marked with [system][heartbeat] but stays role 'user'.
-    assert.match(trigger?.content ?? '', /^\[system\]\[heartbeat\] /)
+    assert.match(decision.messages[summaryIndex]?.content ?? '', /^\[system: compact\]\n/)
+    // The wake trigger is marked with [system: heartbeat] but stays role 'user'.
+    assert.match(trigger?.content ?? '', /^\[system: heartbeat\]\n/)
     // The user trigger carries the wake text but no memory section (memory is in system).
     assert.doesNotMatch(trigger?.content ?? '', /## 我的记忆/)
   })
@@ -542,7 +542,7 @@ describe('runHeartbeat', () => {
     assert.ok(all.includes('「图片已发送」'))
     assert.ok(all.includes('看看这张图'))
     // The wake trigger is still present.
-    assert.ok(all.includes('heartbeat 醒来'))
+    assert.ok(all.includes('此刻想做什么就做什么'))
   })
 
   test('system prompt = dynamic wall clock + MEMORY.md self, no MOOD/ENERGY hints', async () => {
@@ -576,9 +576,9 @@ describe('runHeartbeat', () => {
     assert.match(system.content, /不要解释自己/)
     assert.match(system.content, /有感受，不要总结/)
     assert.match(system.content, /把这段独处过好/)
-    // The [system]-prefix identity guidance explains heartbeat + compact history.
-    assert.match(system.content, /\[system\]\[heartbeat\]/)
-    assert.match(system.content, /\[system\]\[compact\]/)
+    // The [system: …]-prefix identity guidance explains heartbeat + compact history.
+    assert.match(system.content, /\[system: heartbeat\]/)
+    assert.match(system.content, /\[system: compact\]/)
     assert.match(system.content, /不是用户说的/)
     // No mood/energy output markers are requested or parsed anymore.
     assert.doesNotMatch(system.content, /MOOD\s*:|ENERGY\s*:/)
@@ -595,15 +595,15 @@ describe('runHeartbeat', () => {
     assert.match(DECISION_SYSTEM, /不要解释自己/)
     assert.match(DECISION_SYSTEM, /有感受，不要总结/)
     assert.match(DECISION_SYSTEM, /作为一个AI/)
-    // The [system]-marker identity guidance still follows the persona block.
+    // The [system: …]-marker identity guidance still follows the persona block.
     assert.match(DECISION_SYSTEM, /不是用户说的/)
-    assert.match(DECISION_SYSTEM, /\[system\]\[heartbeat\]/)
-    assert.match(DECISION_SYSTEM, /\[system\]\[compact\]/)
-    assert.match(DECISION_SYSTEM, /没有 \[system\] 前缀的消息才是真实的对话/)
+    assert.match(DECISION_SYSTEM, /\[system: heartbeat\]/)
+    assert.match(DECISION_SYSTEM, /\[system: compact\]/)
+    assert.match(DECISION_SYSTEM, /没有 \[system: …\] 前缀的消息才是真实的对话/)
     // The speaking demonstration is the first impression — the mechanism
     // explanation comes after it, not before.
-    assert.ok(DECISION_SYSTEM.indexOf('你不是聊天机器人') < DECISION_SYSTEM.indexOf('[system]'))
-    assert.ok(DECISION_SYSTEM.indexOf('能一句话说完') < DECISION_SYSTEM.indexOf('[system]'))
+    assert.ok(DECISION_SYSTEM.indexOf('你不是聊天机器人') < DECISION_SYSTEM.indexOf('[system: '))
+    assert.ok(DECISION_SYSTEM.indexOf('能一句话说完') < DECISION_SYSTEM.indexOf('[system: '))
   })
 
   test('DECISION_SYSTEM stays in its solitude narrative — chat-only conversation-mode never leaks in', () => {
@@ -701,7 +701,7 @@ describe('runHeartbeat', () => {
 describe('heartbeat reply-user awareness', () => {
   /** The newest heartbeat wake trigger in a decision request body. */
   function newestHeartbeatTrigger(decision: { messages: Array<{ role: string; content: string }> }): string | undefined {
-    const triggers = decision.messages.filter((message) => message.role === 'user' && message.content.includes('heartbeat 醒来'))
+    const triggers = decision.messages.filter((message) => message.role === 'user' && message.content.includes('[system: heartbeat]'))
     return triggers[triggers.length - 1]?.content
   }
 
@@ -757,7 +757,7 @@ describe('heartbeat reply-user awareness', () => {
 
   test('skips prior heartbeat triggers to find the real user message beneath them', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
-    store.addMessage(SELF_ID, { role: 'user', content: '（heartbeat 醒来）此刻想做什么就做什么。', metadata: { kind: 'heartbeat' } })
+    store.addMessage(SELF_ID, { role: 'user', content: '[system: heartbeat]\n此刻想做什么就做什么。', metadata: { kind: 'heartbeat' } })
     store.addMessage(SELF_ID, { role: 'assistant', content: '早前心跳输出', metadata: { kind: 'heartbeat' } })
     store.addMessage(SELF_ID, { role: 'user', content: '你看到我的消息了吗？', metadata: {} })
     const { decision } = await runDecisionWith(store)
