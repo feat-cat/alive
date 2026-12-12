@@ -38,6 +38,7 @@ import {
 } from './_workspace-tools.ts'
 import { executeWebDownload, executeWebFetch, executeWebSearch } from './_web.ts'
 import { buildMcpTools, cachedMcpClients, discoverMcpClients } from './_mcp.ts'
+import { applyDndClear, applyDndGet, applyDndSet } from './_dnd.ts'
 import {
   appendDailyLog,
   dateFromDay,
@@ -270,6 +271,48 @@ const DIARY_TOOLS: Array<{
         return { content: error instanceof Error ? error.message : String(error), isError: true }
       }
     },
+  },
+]
+
+/**
+ * DND (免打扰) tools: the agent's own quiet switch. State lives in the
+ * system-reserved `_internal/dnd.json` (AI-invisible / AI-untouchable via the
+ * generic blob tools). While a window is active, incoming user/heartbeat/timer
+ * messages are persisted into context but not answered until the next turn.
+ */
+const DND_TOOLS: Array<{
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  run: (tc: ToolContext, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }>
+}> = [
+  {
+    name: 'dnd_set',
+    description:
+      '开启免打扰：在指定时间内屏蔽 user/heartbeat/timer 来源的消息（不立即回复，但会进入上下文下次一起处理）。blocked 缺省 = 全部屏蔽；durationSeconds 最长 12 小时（超出截断）；expiresAt 必须是未来时间（ISO 时间戳或毫秒时间戳）；reason 可选。',
+    parameters: {
+      durationSeconds: { type: 'number', description: '免打扰持续秒数（1-43200，默认 43200 = 12 小时；超出截断到 12 小时）' },
+      expiresAt: { type: 'string', description: '截止时间（ISO 时间戳或毫秒时间戳；必须晚于现在；与 durationSeconds 二选一，durationSeconds 优先）' },
+      blocked: {
+        type: 'array',
+        description: '要屏蔽的来源数组：user / heartbeat / timer（缺省 = 三者全屏蔽）',
+        items: { type: 'string', enum: ['user', 'heartbeat', 'timer'] },
+      },
+      reason: { type: 'string', description: '可选原因（≤200 字，写入状态，AI 下次能看到）' },
+    },
+    run: (tc, args) => applyDndSet(tc.context, args),
+  },
+  {
+    name: 'dnd_clear',
+    description: '关闭免打扰：删除当前免打扰状态。',
+    parameters: {},
+    run: (tc) => applyDndClear(tc.context),
+  },
+  {
+    name: 'dnd_get',
+    description: '查看当前免打扰状态：截止时间、屏蔽了哪些来源、原因；无则提示"当前无免打扰"。',
+    parameters: {},
+    run: (tc) => applyDndGet(tc.context),
   },
 ]
 
@@ -531,6 +574,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
     ...BLOB_TOOLS,
     ...WORKSPACE_TOOLS,
     ...DIARY_TOOLS,
+    ...DND_TOOLS,
     ...CHATLOG_TOOLS,
     SEARCH_TOOL,
     FETCH_TOOL,

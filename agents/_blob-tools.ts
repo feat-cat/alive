@@ -66,10 +66,26 @@ export function normalizeBlobKey(value: string): string | null {
   return parts.join('/')
 }
 
+/**
+ * Reserved system-internal blob prefix. Keys under `_internal/` are runtime
+ * system state: the AI's generic blob tools must NEVER read/write/delete them.
+ * `scopedBlobKey` throws for such keys by default so every AI-facing blob tool
+ * degrades to an `isError` result without touching the store. System code
+ * (dnd, chat's source gate, turn-active/queue) accesses `_internal/` via the
+ * dedicated helpers in `_internal.ts` instead, which bypass this check.
+ */
+export const INTERNAL_KEY_PREFIX = '_internal/'
+
+/** True when a normalized blob key lives in the AI-inaccessible system zone. */
+export function isInternalBlobKey(key: string): boolean {
+  return key.startsWith(INTERNAL_KEY_PREFIX)
+}
+
 /** Scope a blob key to a conversation, except agent-global memory keys. */
 export function scopedBlobKey(conversationId: string, key: string): string {
   const normalized = normalizeBlobKey(key)
   if (!normalized) throw new Error(`Invalid blob key: '${key}'.`)
+  if (isInternalBlobKey(normalized)) throw new Error(`No permission to access key: '${key}'.`)
   if (normalized.startsWith('memory/')) return normalized
   return `projects/${safeSegment(conversationId)}/${normalized}`
 }
@@ -92,9 +108,15 @@ export async function deleteBlobKey(context: MakersContext, conversationId: stri
 
 export async function listBlobKeys(context: MakersContext, conversationId: string, prefix: string): Promise<string[]> {
   const store = await getBlobStore()
-  const scopedPrefix = prefix ? scopedBlobKey(conversationId, prefix) : `projects/${safeSegment(conversationId)}/`
+  // System-reserved zone: never list `_internal/` keys, even when the caller
+  // asks for them (or asks for everything — a bare list must not surface them).
+  const normalizedPrefix = prefix ? (normalizeBlobKey(prefix) ?? '') : ''
+  if (normalizedPrefix.startsWith(INTERNAL_KEY_PREFIX)) return []
+  const scopedPrefix = normalizedPrefix ? scopedBlobKey(conversationId, normalizedPrefix) : `projects/${safeSegment(conversationId)}/`
   const { blobs } = await store.list({ prefix: scopedPrefix })
-  return blobs.map((blob) => blob.key)
+  return blobs
+    .map((blob) => blob.key)
+    .filter((key) => !isInternalBlobKey(key))
 }
 
 /* ------------------------------------------------------------------ */

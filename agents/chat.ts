@@ -89,6 +89,7 @@ import {
   type ActiveTurn,
 } from './_memory.ts'
 import { buildTools, buildToolsAsync, formatDeclinedContent } from './_tools.ts'
+import { isSourceBlocked, sourceFromBody, type DndSource } from './_dnd.ts'
 
 // Generous budget for interactive chat: the user is present and can stop the
 // turn, so a long working session (e.g. sandbox exploration) is allowed.
@@ -1069,6 +1070,15 @@ export async function onRequest(context: any): Promise<Response> {
     const images = validateImages(imagesValue(ctx))
     if (!message.trim() && images.length === 0) throw new Error('message is required and must not be empty.')
     const conversationId = resolveConversationId(ctx, SELF_ID)
+    // DND gate (plan B — ONLY the body `source` field decides): a blocked
+    // source (user/heartbeat/timer) is persisted into context but NOT answered
+    // now — no LLM call, no stream. cf-mcp only checks res.ok, so a 200 JSON
+    // acknowledgement is the correct swallow-and-confirm shape.
+    const source = sourceFromBody(ctx.request?.body)
+    if (await isSourceBlocked(ctx, source)) {
+      await persistBlockedMessage(ctx, conversationId, message, images, source)
+      return jsonOk({ dnd: 'blocked', source })
+    }
     if (wantsJson(ctx)) {
       const result = await runChat(ctx, { message, images, conversationId, signal })
       return jsonOk(result)
@@ -1080,6 +1090,35 @@ export async function onRequest(context: any): Promise<Response> {
   } catch (error) {
     return errorResponse(error)
   }
+}
+
+/**
+ * Persist a DND-blocked incoming message into the store + chatlog so it enters
+ * context and is handled with the next user turn. No merge/queue logic runs —
+ * a blocked source is never "answered", so it must not be treated as a resend
+ * candidate nor start (or interrupt) a turn. The source travels in the chatlog
+ * metadata so the next model turn can see where it came from.
+ */
+async function persistBlockedMessage(
+  context: MakersContext,
+  conversationId: string,
+  message: string,
+  images: string[],
+  source: DndSource,
+): Promise<void> {
+  const content = buildUserContent(message, images)
+  const storeContent = typeof content === 'string' ? content : JSON.stringify(content)
+  const hasImages = images.length > 0
+  await persistHistory(
+    context,
+    conversationId,
+    'user',
+    storeContent,
+    {
+      kind: 'user',
+      metadata: { kind: 'user', source, dndBlocked: true, ...(hasImages ? { hasImage: true } : {}) },
+    },
+  )
 }
 
 function messageValue(context: MakersContext): string {

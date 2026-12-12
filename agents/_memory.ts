@@ -41,7 +41,8 @@ import {
   type StoreMessage,
 } from './_shared.ts'
 import { chatCompletion, parseGatewayModel, stripImageContent, type LlmContent, type LlmContentPart, type LlmMessage, type ToolRunRecord } from './_llm.ts'
-import { getBlobStore, type BlobStore } from './_blob-tools.ts'
+import { getBlobStore } from './_blob-tools.ts'
+import { deleteInternalKey, readInternalText, writeInternalText } from './_internal.ts'
 
 const LOG_ROLE = 'assistant'
 const LOG_METADATA_KIND = 'agent-log'
@@ -1317,25 +1318,25 @@ export interface QueueMessage {
   ts: string
 }
 
-/** Blob key of the per-conversation active-turn marker. */
+/** Blob key of the per-conversation active-turn marker (system-internal zone). */
 export function activeTurnBlobKey(conversationId: string): string {
-  return `memory/turn-active-${safeSegment(conversationId)}.json`
+  return `_internal/turn-active-${safeSegment(conversationId)}.json`
 }
 
-/** Blob key of the per-conversation interrupt queue (JSON array). */
+/** Blob key of the per-conversation interrupt queue (system-internal zone). */
 export function queueBlobKey(conversationId: string): string {
-  return `memory/queue-${safeSegment(conversationId)}.json`
+  return `_internal/queue-${safeSegment(conversationId)}.json`
 }
 
 /**
  * Mark the start of an AI turn (cleared by `clearActiveTurn` in a finally).
  * Best-effort: a Blob failure degrades silently so an autonomous turn is never
- * blocked by the (optional) interrupt-queue machinery.
+ * blocked by the (optional) interrupt-queue machinery. The marker is runtime
+ * state, so it lives under `_internal/` (AI-invisible / AI-untouchable).
  */
 export async function setActiveTurn(context: MakersContext, conversationId: string, turn: ActiveTurn): Promise<void> {
   try {
-    const store = await getBlobStore()
-    await store.setJSON(activeTurnBlobKey(conversationId), turn)
+    await writeInternalText(context, activeTurnBlobKey(conversationId), JSON.stringify(turn))
   } catch {
     /* best-effort: without the marker interrupts simply start new turns */
   }
@@ -1347,8 +1348,7 @@ export async function setActiveTurn(context: MakersContext, conversationId: stri
  */
 export async function clearActiveTurn(context: MakersContext, conversationId: string): Promise<void> {
   try {
-    const store = await getBlobStore()
-    await store.delete(activeTurnBlobKey(conversationId))
+    await deleteInternalKey(context, activeTurnBlobKey(conversationId))
   } catch {
     /* best-effort */
   }
@@ -1362,9 +1362,8 @@ export async function clearActiveTurn(context: MakersContext, conversationId: st
  */
 export async function getActiveTurn(context: MakersContext, conversationId: string): Promise<ActiveTurn | null> {
   try {
-    const store = await getBlobStore()
-    const raw = (await store.get(activeTurnBlobKey(conversationId))) as string | null
-    if (typeof raw !== 'string' || !raw.trim()) return null
+    const raw = await readInternalText(context, activeTurnBlobKey(conversationId))
+    if (!raw) return null
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     const record = parsed as Record<string, unknown>
@@ -1387,11 +1386,10 @@ export async function getActiveTurn(context: MakersContext, conversationId: stri
  */
 export async function enqueueMessage(context: MakersContext, conversationId: string, text: string): Promise<boolean> {
   try {
-    const store = await getBlobStore()
     const key = queueBlobKey(conversationId)
-    const items = await readQueueItems(store, key)
+    const items = await readQueueItems(context, key)
     items.push({ text, ts: nowIso() })
-    await store.setJSON(key, items)
+    await writeInternalText(context, key, JSON.stringify(items))
     return true
   } catch {
     return false
@@ -1407,9 +1405,8 @@ export async function enqueueMessage(context: MakersContext, conversationId: str
  */
 export async function drainQueue(context: MakersContext, conversationId: string): Promise<LlmMessage[]> {
   try {
-    const store = await getBlobStore()
     const key = queueBlobKey(conversationId)
-    const items = await readQueueItems(store, key)
+    const items = await readQueueItems(context, key)
     if (items.length === 0) return []
     const drained: LlmMessage[] = []
     for (const item of items) {
@@ -1420,7 +1417,8 @@ export async function drainQueue(context: MakersContext, conversationId: string)
       await persistHistory(context, conversationId, 'user', text, { kind: 'user' })
       drained.push({ role: 'user', content: text })
     }
-    await store.delete(key)
+    // The queue is only cleared once every item reached the store.
+    await deleteInternalKey(context, key)
     return drained
   } catch {
     return []
@@ -1428,9 +1426,9 @@ export async function drainQueue(context: MakersContext, conversationId: string)
 }
 
 /** Parse the queue JSON array (defensive: any corruption degrades to []). */
-async function readQueueItems(store: BlobStore, key: string): Promise<QueueMessage[]> {
-  const raw = (await store.get(key)) as string | null
-  if (typeof raw !== 'string' || !raw.trim()) return []
+async function readQueueItems(context: MakersContext, key: string): Promise<QueueMessage[]> {
+  const raw = await readInternalText(context, key)
+  if (!raw) return []
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []

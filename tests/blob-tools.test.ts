@@ -52,6 +52,10 @@ describe('scopedBlobKey', () => {
   test('throws on invalid keys', () => {
     assert.throws(() => scopedBlobKey(SELF_ID, '../evil'), /Invalid blob key/)
   })
+  test('rejects _internal/ keys (system-reserved, AI-inaccessible)', () => {
+    assert.throws(() => scopedBlobKey(SELF_ID, '_internal/dnd.json'), /No permission/)
+    assert.throws(() => scopedBlobKey(SELF_ID, '_internal/turn-active-eo-self.json'), /No permission/)
+  })
 })
 
 describe('injected blob store read/write', () => {
@@ -98,6 +102,26 @@ describe('injected blob store read/write', () => {
     injectBlobStoreForTesting(blob)
     await deleteBlobKey(makeContext({}), SELF_ID, 'notes.md')
     assert.equal(blob.blobMap.has('projects/eo-self/notes.md'), false)
+  })
+
+  test('listBlobKeys never surfaces _internal/ keys, even for a bare list', async () => {
+    const blob = makeMockBlobStore({
+      'projects/eo-self/workspace/a.ts': '1',
+      '_internal/dnd.json': '{"expiresAt":1,"blocked":["user"]}',
+      '_internal/queue-eo-self.json': '[]',
+    })
+    injectBlobStoreForTesting(blob)
+    const context = makeContext({})
+
+    // A bare list (no prefix) must not return any _internal/ key.
+    const all = await listBlobKeys(context, SELF_ID, '')
+    assert.ok(!all.some((key) => key.startsWith('_internal/')), 'bare list leaks _internal/ keys')
+
+    // Listing the _internal/ prefix itself yields nothing.
+    const internal = await listBlobKeys(context, SELF_ID, '_internal')
+    assert.deepEqual(internal, [])
+    const deeper = await listBlobKeys(context, SELF_ID, '_internal/')
+    assert.deepEqual(deeper, [])
   })
 })
 
@@ -158,6 +182,37 @@ describe('blob write/edit tools', () => {
     const result = await blobDeleteTool(makeContext({}), SELF_ID, { key: 'notes.md' })
     assert.equal(result.isError, undefined)
     assert.equal(blob.blobMap.has('projects/eo-self/notes.md'), false)
+  })
+
+  test('all blob tools hard-block _internal/ keys without touching the store', async () => {
+    const blob = makeMockBlobStore({
+      '_internal/dnd.json': '{"expiresAt":9999999999999,"blocked":["timer"]}',
+    })
+    injectBlobStoreForTesting(blob)
+    const context = makeContext({})
+    const internalKey = '_internal/dnd.json'
+
+    const read = await blobReadTool(context, SELF_ID, { key: internalKey })
+    assert.equal(read.isError, true)
+    assert.match(read.content, /No permission/)
+
+    const write = await blobWriteTool(context, SELF_ID, { key: internalKey, content: 'x' })
+    assert.equal(write.isError, true)
+    assert.match(write.content, /No permission/)
+
+    const edit = await blobEditTool(context, SELF_ID, {
+      key: internalKey,
+      input: '*** Begin Patch\n*** Update File: dnd.json\n-a\n+b\n*** End Patch',
+    })
+    assert.equal(edit.isError, true)
+    assert.match(edit.content, /No permission/)
+
+    const del = await blobDeleteTool(context, SELF_ID, { key: internalKey })
+    assert.equal(del.isError, true)
+    assert.match(del.content, /No permission/)
+
+    // The system key was never read, modified or deleted.
+    assert.equal(blob.blobMap.get(internalKey), '{"expiresAt":9999999999999,"blocked":["timer"]}')
   })
 })
 
