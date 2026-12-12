@@ -99,6 +99,14 @@ export function mcpErrorSummary(error: unknown): string {
  * segment is trimmed, validated as an http(s) URL, and invalid segments are
  * skipped (best-effort). `name` defaults to the URL host.
  *
+ * A segment may carry a custom tool-name prefix before the URL
+ * (`name:https://host/path#token`), so a long host (e.g.
+ * `alive-mcp.featcat.tech`) no longer forces the full
+ * `alive-mcp.featcat.tech_timer_create` tool names — `sched:https://…` yields
+ * `sched_timer_create`. The name is restricted to letters / digits / `_` / `-`
+ * and lowercased, so it can never smuggle characters into a tool name; a
+ * malformed prefix falls back to the legacy format and is skipped if invalid.
+ *
  * Each segment may carry an optional bearer token after `#`
  * (`https://host/path#token`), used for cf-mcp's MCP_AUTH_TOKEN (S-2). The
  * token is stripped from the URL before connecting and stored in `token`. A
@@ -111,12 +119,19 @@ export function parseMcpServers(envValue: string | undefined): McpServerConfig[]
   for (const raw of envValue.split(',')) {
     const segment = raw.trim()
     if (!segment) continue
+    // Optional custom tool-name prefix: `name:https://…`. Only a safe short
+    // name immediately followed by an http(s) URL counts as a prefix; anything
+    // else is processed as the legacy `url#token` format below, so old configs
+    // stay valid and a malicious / malformed prefix is never accepted.
+    const prefixMatch = /^([a-z0-9_-]+):(https?:\/\/)/i.exec(segment)
+    const customName = prefixMatch ? prefixMatch[1].toLowerCase() : ''
+    const body = prefixMatch ? segment.slice(prefixMatch[1].length + 1) : segment
     // Split an optional `#token` tail. A URL may legitimately contain a `#`
     // only for a fragment; MCP servers don't use fragments, so treating it as a
     // token carrier is unambiguous and keeps the comma format intact.
-    const hashIndex = segment.indexOf('#')
-    const url = (hashIndex >= 0 ? segment.slice(0, hashIndex) : segment).trim()
-    const token = hashIndex >= 0 ? segment.slice(hashIndex + 1).trim() : ''
+    const hashIndex = body.indexOf('#')
+    const url = (hashIndex >= 0 ? body.slice(0, hashIndex) : body).trim()
+    const token = hashIndex >= 0 ? body.slice(hashIndex + 1).trim() : ''
     if (!url) continue
     let hostname = ''
     try {
@@ -129,7 +144,7 @@ export function parseMcpServers(envValue: string | undefined): McpServerConfig[]
     } catch {
       continue // invalid URL — best-effort skip
     }
-    configs.push({ url, name: hostname || 'mcp', ...(token ? { token } : {}) })
+    configs.push({ url, name: customName || hostname || 'mcp', ...(token ? { token } : {}) })
   }
   return configs
 }

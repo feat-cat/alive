@@ -126,6 +126,50 @@ describe('parseMcpServers', () => {
     assert.equal(configs[0].url, 'https://a.test/mcp')
   })
 
+  test('custom name prefix: sched:https://…#tok -> short tool prefix', () => {
+    const configs = parseMcpServers('sched:https://alive-mcp.featcat.tech#tok')
+    assert.equal(configs.length, 1)
+    assert.deepEqual(configs[0], { url: 'https://alive-mcp.featcat.tech', name: 'sched', token: 'tok' })
+  })
+
+  test('custom name prefix without a token', () => {
+    const configs = parseMcpServers('sched:https://a.test/mcp')
+    assert.equal(configs.length, 1)
+    assert.deepEqual(configs[0], { url: 'https://a.test/mcp', name: 'sched' })
+  })
+
+  test('legacy format (no prefix) still defaults name to the URL host', () => {
+    const configs = parseMcpServers('https://a.test/mcp#tok')
+    assert.equal(configs.length, 1)
+    assert.deepEqual(configs[0], { url: 'https://a.test/mcp', name: 'a.test', token: 'tok' })
+  })
+
+  test('prefix is lowercased so tool prefixes stay consistent', () => {
+    const configs = parseMcpServers('Sched:https://a.test/mcp')
+    assert.equal(configs.length, 1)
+    assert.equal(configs[0].name, 'sched')
+  })
+
+  test('malformed prefix (space, bad chars) falls back to legacy parsing', () => {
+    // `bad name:` has a space, so it is not a valid prefix; the whole segment
+    // is then treated as a URL and skipped (invalid URL — best-effort).
+    const configs = parseMcpServers('bad name:https://a.test/mcp')
+    assert.equal(configs.length, 0)
+  })
+
+  test('a name prefix never relaxes the HTTPS-only SSRF guard', () => {
+    const configs = parseMcpServers('sched:http://127.0.0.1:8080/mcp#tok')
+    assert.equal(configs.length, 0)
+  })
+
+  test('mixes prefixed and legacy servers in one comma-separated value', () => {
+    const configs = parseMcpServers('sched:https://a.test/mcp#tok,https://b.test/mcp,gh:https://c.test/mcp')
+    assert.equal(configs.length, 3)
+    assert.deepEqual(configs[0], { url: 'https://a.test/mcp', name: 'sched', token: 'tok' })
+    assert.deepEqual(configs[1], { url: 'https://b.test/mcp', name: 'b.test' })
+    assert.deepEqual(configs[2], { url: 'https://c.test/mcp', name: 'gh' })
+  })
+
   test('S-2: parses an optional #token per server and strips it from the URL', () => {
     const configs = parseMcpServers('https://a.test/mcp#secret,https://b.test/mcp,https://c.test/mcp#')
     assert.equal(configs.length, 3)
@@ -332,6 +376,18 @@ describe('buildMcpTools', () => {
     assert.equal(defs[0].name, 'gh.test_web_search')
     assert.notEqual(defs[0].name, 'web_search')
     assert.equal(defs[0].description, 'server-side search')
+  })
+
+  test('custom name prefix yields short tool names end-to-end', async () => {
+    mock.method(globalThis, 'fetch', makeMcpFetch([
+      { url: 'https://alive-mcp.featcat.tech', tools: [{ name: 'timer_create', description: 'create a timer' }] },
+    ]))
+    const context = makeContext({ env: { ALIVE_MCP_SERVERS: 'sched:https://alive-mcp.featcat.tech' } })
+    const clients = await discoverMcpClients(context, undefined, 500)
+    const defs = buildMcpTools(clients)
+    assert.equal(defs.length, 1)
+    assert.equal(defs[0].name, 'sched_timer_create')
+    assert.equal(defs[0].description, 'create a timer')
   })
 
   test('merges tools from multiple servers with distinct prefixes', async () => {

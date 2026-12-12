@@ -146,6 +146,7 @@ alive/
 | `AI_GATEWAY_BASE_URL` | 是                    | AI Gateway base URL（自动注入）              |
 | `AI_GATEWAY_MODEL`    | 否                    | 模型名，默认 `@makers/deepseek-v4-flash`；可加 `[1m]`/`[256k]` 上下文窗口标记（自动压缩依据；会先剥掉，绝不发给网关）和/或 `:none\|:low\|:medium\|:high\|:max` 思考强度后缀（`:none` 关闭思考；后缀会先剥掉，`model` 字段只发去掉后缀的名字）。未配 `[1m]` 时上下文窗口默认 256k |
 | `ALIVE_TZ`            | 否                    | 喂给 AI 的墙钟所用 IANA 时区（如 `Asia/Shanghai`）；不设置 = 函数本地时区。EdgeOne Functions 运行在 UTC，需要北京时间时设 `ALIVE_TZ=Asia/Shanghai` |
+| `ALIVE_MCP_SERVERS`   | 否                    | 逗号分隔的公共 MCP 服务器 root URL 列表；每台服务器的工具以 `<name>_<tool>` 注入，`<name>` 默认取 URL 主机名，也可在 URL 前写短前缀：`sched:https://…` 会把 `alive-mcp.featcat.tech_timer_create` 变成 `sched_timer_create`。前缀只允许字母数字 `_` 和 `-`。URL 后可加 `#token`，每次请求发送 `Authorization: Bearer <token>`（如 cf-mcp）。连不上的服务器会被跳过（详见 `.env.example`） |
 | `ALIVE_AUTH_TOKEN`    | 否                    | 可选 Bearer Token；设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`。不设置则全部开放（本地开发默认）。**公开部署必须设置** |
 
 > 除 `ALIVE_TZ` 外，代码只从 `context.env`（经 `envString`）读取环境变量；`ALIVE_TZ` 由 `readTimeZone()` 从 `process.env` 读取（EdgeOne Functions 的 Node 运行时会把 `env set` 的值暴露在 `process.env`）。
