@@ -170,7 +170,10 @@ export async function getRecentMessages(context: MakersContext, conversationId: 
  * system-originated (heartbeat wake triggers, compact summaries), never the
  * user. Injected after the persona block of heartbeat's DECISION_SYSTEM and
  * reused by chat so both endpoints share one explanation of heartbeat/compact
- * identity.
+ * identity. The marker matches the store prefix `[system][heartbeat]` /
+ * `[system][compact]` (see `withSystemIdentity`); the wire message from
+ * cf-mcp (`[system: heartbeat]` / `[system: timer]`) is a different, inbound
+ * trigger format and is not explained here.
  */
 export const SYSTEM_HISTORY_GUIDANCE = [
   '历史消息里带 [system] 前缀的内容不是用户说的：',
@@ -646,8 +649,9 @@ export function formatDailyEntry(text: string, ts = nowIso()): string {
  * to the same file; different days write different files. Returns the blob key.
  *
  * In-process per-day serialization: a same-calendar-day append is a non-atomic
- * read-modify-write on `memory/daily/YYYY-MM-DD.md`, so when /chat and
- * /heartbeat write the SAME day file in parallel the plain path can drop an
+ * read-modify-write on `memory/daily/YYYY-MM-DD.md`, so when /chat and a
+ * heartbeat wake (also delivered via /chat, source=heartbeat) write the SAME
+ * day file in parallel the plain path can drop an
  * entry (last writer wins). Each day keeps its own promise tail — appends for
  * one date run strictly in order, and a failed append is swallowed into the
  * tail so the queue can never get stuck. This closes the gap inside a single
@@ -790,7 +794,8 @@ export function chatlogBlobKey(at: Date): string {
 /**
  * In-process per-day serialization for chatlog appends. A same-calendar-day
  * append is a non-atomic read-modify-write on `chatlog/YYYY-MM-DD.jsonl`, so
- * when `/chat` and the public `/heartbeat` write the SAME day file in parallel
+ * when /chat and a heartbeat wake (also delivered via /chat, source=heartbeat)
+ * write the SAME day file in parallel
  * the plain path can drop a line (last writer wins). Each day keeps its own
  * promise tail: appends for one date run strictly in order, and a failed append
  * is swallowed into the tail so the queue can never get stuck. This closes the

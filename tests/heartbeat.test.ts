@@ -1,5 +1,6 @@
 /**
- * Tests for the heartbeat endpoint (`agents/heartbeat.ts`).
+ * Tests for the heartbeat turn logic (`agents/heartbeat.ts` — `runHeartbeat`,
+ * which the /chat endpoint drives for requests with `source: 'heartbeat'`).
  *
  * The gateway fetch is mocked to return one or more payloads (tool-call rounds
  * then a final text). Blob access is injected with an in-memory store. All
@@ -16,7 +17,7 @@ import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
-import { onRequest as heartbeatOnRequest, runHeartbeat, DECISION_SYSTEM } from '../agents/heartbeat.ts'
+import { runHeartbeat, DECISION_SYSTEM } from '../agents/heartbeat.ts'
 import { setLlmRetryForTesting } from '../agents/_llm.ts'
 import { dateKey, INITIAL_MEMORY_SEED } from '../agents/_memory.ts'
 import { SELF_ID, type Env } from '../agents/_shared.ts'
@@ -99,7 +100,7 @@ afterEach(() => {
   setLlmRetryForTesting(null)
 })
 
-describe('POST /heartbeat', () => {
+describe('runHeartbeat', () => {
   test('pure text output (no tools): zero sandbox, one heartbeat log, state updated', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
     const sandbox = makeMockSandbox()
@@ -215,19 +216,19 @@ describe('POST /heartbeat', () => {
     assert.ok(saved.lastActivityAt > 0)
   })
 
-  test('onRequest returns 200 when the no-sandbox AI falls back to text', async () => {
+  test('no-sandbox AI falls back to text: runHeartbeat resolves with the fallback text', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
-    mockGateway(
+    const context = withGatewayEnv(store)
+    const gateway = mockGateway(
       llmToolCallResponse('workspace_list', {}),
       llmTextResponse('没有沙箱，先思考。'),
     )
 
-    const res = await heartbeatOnRequest(withGatewayEnv(store))
-    assert.equal(res.status, 200)
-    const body = (await res.json()) as { ok: boolean; touchedSandbox: boolean; text: string }
-    assert.equal(body.ok, true)
-    assert.equal(body.touchedSandbox, true)
-    assert.ok(body.text.includes('没有沙箱'))
+    const result = await runHeartbeat(context)
+    assert.equal(gateway.calls, 2)
+    assert.equal(result.toolCount, 1)
+    assert.equal(result.touchedSandbox, true)
+    assert.ok(result.text.includes('没有沙箱'))
   })
 
   test('empty output degrades to a fallback log entry and still updates state', async () => {
@@ -309,15 +310,11 @@ describe('POST /heartbeat', () => {
     assert.match(last?.content ?? '', /做了一些事/)
   })
 
-  test('gateway failure: runHeartbeat rejects, onRequest maps to a stable 500', async () => {
+  test('gateway failure: runHeartbeat rejects with the gateway error', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
     mockGatewayError(503)
 
-    const res = await heartbeatOnRequest(withGatewayEnv(store))
-    assert.equal(res.status, 500)
-    const body = (await res.json()) as { ok: boolean; error: string }
-    assert.equal(body.ok, false)
-    assert.match(body.error, /AI gateway HTTP 503/)
+    await assert.rejects(() => runHeartbeat(withGatewayEnv(store)), /AI gateway HTTP 503/)
   })
 
   test('LLM 503 with zero workspace calls: sandbox is never activated (no commands.run)', async () => {
@@ -351,11 +348,7 @@ describe('POST /heartbeat', () => {
     injectBlobStoreForTesting(blob)
     mockGatewayError(503)
 
-    const res = await heartbeatOnRequest(withGatewayEnv(store))
-    assert.equal(res.status, 500) // errorResponse still maps to a stable 500
-    const body = (await res.json()) as { ok: boolean; error: string }
-    assert.equal(body.ok, false)
-    assert.match(body.error, /AI gateway HTTP 503/)
+    await assert.rejects(() => runHeartbeat(withGatewayEnv(store)), /AI gateway HTTP 503/)
 
     // The failure is archived to the chatlog with kind:'error' and a JSON
     // content so /history and the chatlog tools can render it structurally.
@@ -417,30 +410,24 @@ describe('POST /heartbeat', () => {
     assert.equal(blob.blobMap.get('projects/eo-self/workspace/draft.ts'), 'export const draft = 1;\n')
   })
 
-  test('onRequest returns a 200 JSON envelope with text/turns/touchedSandbox', async () => {
+  test('runHeartbeat returns the HeartbeatResult envelope with text/turns/touchedSandbox', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    const context = withGatewayEnv(store)
     mockGateway(llmTextResponse('今天心情不错，留个脚印。'))
 
-    const res = await heartbeatOnRequest(withGatewayEnv(store))
-    assert.equal(res.status, 200)
-    const body = (await res.json()) as { ok: boolean; text: string; turns: number; touchedSandbox: boolean }
-    assert.equal(body.ok, true)
-    assert.ok(body.text.includes('今天心情不错'))
-    assert.equal(body.turns, 1)
-    assert.equal(body.touchedSandbox, false)
-    assert.equal('mood' in body, false)
-    assert.equal('energy' in body, false)
+    const result = await runHeartbeat(context)
+    assert.ok(result.text.includes('今天心情不错'))
+    assert.equal(result.turns, 1)
+    assert.equal(result.touchedSandbox, false)
+    assert.equal('mood' in result, false)
+    assert.equal('energy' in result, false)
   })
 
-  test('onRequest surfaces 500 when the store is missing (never crashes)', async () => {
+  test('runHeartbeat surfaces an error when the store is missing (never crashes)', async () => {
     const context = makeContext({ env: gatewayEnv() as Env })
     mockGateway(llmTextResponse('想写点什么。'))
 
-    const res = await heartbeatOnRequest(context)
-    assert.equal(res.status, 500)
-    const body = (await res.json()) as { ok: boolean; error: string }
-    assert.equal(body.ok, false)
-    assert.match(body.error, /Store is not available/)
+    await assert.rejects(() => runHeartbeat(context), /Store is not available/)
   })
 
   test('auto-compacts an overgrown context before the decision turn', async () => {

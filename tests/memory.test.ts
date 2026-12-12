@@ -1143,7 +1143,7 @@ describe('appendChatlogRecord / chatlogBlobKey', () => {
     // Slow the commit path through a macrotask so an unsynchronized pair of
     // read-modify-writes CAN lose the first write (both read the empty file,
     // both commit, the second overwrites the first) — exactly the race between
-    // /chat and the public /heartbeat that per-day serialization must prevent.
+    // /chat turns and heartbeat wake-ups that per-day serialization must prevent.
     const baseSet = blob.set
     blob.set = async (key, value, options) => {
       await new Promise((resolve) => setTimeout(resolve, 5))

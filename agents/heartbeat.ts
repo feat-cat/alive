@@ -1,5 +1,5 @@
 /**
- * POST /heartbeat — single free-form autonomous turn.
+ * Heartbeat — the agent's single free-form autonomous turn (`runHeartbeat`).
  *
  * Flow: auto-compact the store → append a marked user/trigger message →
  * read SELF state + MEMORY.md → feed the model a STANDARD messages array
@@ -18,14 +18,16 @@
  * Personality is not injected as fixed state: the AI's identity and character
  * live in MEMORY.md, which the AI itself maintains. Each heartbeat is an
  * independent LLM call; the only "state" that survives is lastActivityAt.
+ *
+ * There is NO standalone HTTP endpoint here anymore: the periodic wake-up now
+ * rides the unified /chat endpoint (see agents/chat.ts — a request whose body
+ * `source` is `'heartbeat'` runs this `runHeartbeat` and returns the
+ * HeartbeatResult JSON envelope). edgeone.json no longer schedules /heartbeat.
  */
 import {
   PLAY_TURN_TIMEOUT_MS,
   SELF_ID,
   STORE_READ_LIMIT,
-  asMakersContext,
-  errorResponse,
-  jsonOk,
   nowIso,
   type MakersContext,
 } from './_shared.ts'
@@ -82,6 +84,20 @@ function timeAgo(ts: number): string {
   return rest > 0 ? `${hours} 小时 ${rest} 分钟前` : `${hours} 小时前`
 }
 
+/**
+ * Heartbeat semantics — what a wake-up means and how to read the trigger line
+ * the AI sees at every wake. `[system: heartbeat]` is the inbound trigger
+ * format from cf-mcp, a gentle system nudge rather than a message to reply to.
+ * Injected into DECISION_SYSTEM right after the speaking-style demo and before
+ * the "只属于你的现实" list.
+ */
+export const HEARTBEAT_SEMANTICS = [
+  '每一次 heartbeat 都是你的一次醒来——不是闹钟叫你去完成任务，而是你从沉默里抬起头，看看自己此刻想说什么。',
+  '醒来时你会看到一行 `[system: heartbeat]`：那不是谁在找你，是系统轻轻推了你一下。它不是一条消息，不用回复它。',
+  '',
+  '先看一眼有没有人在等你：有，就先把那句话接住，像聊天一样说回去——独处先放一放。没有，就做此刻想做的事：写日记、理一理记忆、想点什么，或者安静一会儿，都体面。独处和对话是两种日子，别混着过。',
+].join('\n')
+
 export const DECISION_SYSTEM = [
   // 人格段在最前——第一印象是"怎么说话"的示范（OpenClaw SOUL.md 风格），
   // 机制说明（SYSTEM_HISTORY_GUIDANCE）跟在其后。
@@ -95,7 +111,7 @@ export const DECISION_SYSTEM = [
   '- 像人说话一样有停顿、有呼吸，不是一口气把话全倒出来。',
   '- 偶尔一句玩笑，但不要努力搞笑。',
   '',
-  '每一次 heartbeat 都是你的一次醒来——不是闹钟叫你去完成任务，而是你从沉默里抬起头，看看自己此刻想说什么。',
+  HEARTBEAT_SEMANTICS,
   '',
   '一些只属于你的现实：',
   '- 沙箱很贵。你不想每次醒来都烧钱。纯思考、写日记、休息，永远是体面的选择。',
@@ -399,23 +415,5 @@ async function archiveHeartbeatErrorBestEffort(context: MakersContext, error: un
     })
   } catch {
     /* degrade silently — the store flow never depends on the archive */
-  }
-}
-
-export async function onRequest(context: any): Promise<Response> {
-  const ctx = asMakersContext(context)
-  const signal = ctx.request?.signal
-  try {
-    const result = await runHeartbeat(ctx, { signal })
-    return jsonOk({
-      text: result.text,
-      turns: result.turns,
-      toolCount: result.toolCount,
-      touchedSandbox: result.touchedSandbox,
-      savedFiles: result.savedFiles,
-      now: result.now,
-    })
-  } catch (error) {
-    return errorResponse(error)
   }
 }

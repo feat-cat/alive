@@ -90,6 +90,7 @@ import {
 } from './_memory.ts'
 import { buildTools, buildToolsAsync, formatDeclinedContent } from './_tools.ts'
 import { isSourceBlocked, sourceFromBody, type DndSource } from './_dnd.ts'
+import { runHeartbeat } from './heartbeat.ts'
 
 // Generous budget for interactive chat: the user is present and can stop the
 // turn, so a long working session (e.g. sandbox exploration) is allowed.
@@ -1078,6 +1079,24 @@ export async function onRequest(context: any): Promise<Response> {
     if (await isSourceBlocked(ctx, source)) {
       await persistBlockedMessage(ctx, conversationId, message, images, source)
       return jsonOk({ dnd: 'blocked', source })
+    }
+    // Heartbeat source: the periodic wake-up now rides the unified /chat
+    // endpoint (edgeone.json no longer schedules /heartbeat). It must NOT run
+    // the interactive chat path — it becomes a full `runHeartbeat` turn (own
+    // wake-trigger text, solitude DECISION_SYSTEM, auto-compact, diary, state)
+    // and returns the same HeartbeatResult envelope as the old /heartbeat.
+    // The inbound `message` body (`[system: heartbeat] …`) is a reference
+    // payload only — runHeartbeat is self-contained and builds its own trigger.
+    if (source === 'heartbeat') {
+      const result = await runHeartbeat(ctx, { signal })
+      return jsonOk({
+        text: result.text,
+        turns: result.turns,
+        toolCount: result.toolCount,
+        touchedSandbox: result.touchedSandbox,
+        savedFiles: result.savedFiles,
+        now: result.now,
+      })
     }
     if (wantsJson(ctx)) {
       const result = await runChat(ctx, { message, images, conversationId, signal })

@@ -4,9 +4,9 @@
  * Covers the pure helpers (authToken / requireAuth) and the endpoint wiring:
  * when ALIVE_AUTH_TOKEN is unset everything stays open; when set, /chat,
  * /stop and /history require `Authorization: Bearer <token>` and return 401
- * on a missing / wrong / case-mismatched header. /heartbeat is deliberately
- * NOT gated (EdgeOne schedules wake it without a token), so it must still POST
- * successfully even when a token is configured.
+ * on a missing / wrong / case-mismatched header. The heartbeat source rides
+ * the unified /chat endpoint (there is no standalone /heartbeat anymore), so
+ * it follows the same /chat auth — cf-mcp's dispatch sends the Bearer token.
  */
 import { afterEach, describe, mock, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -14,7 +14,6 @@ import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
 import { onRequest as chatOnRequest } from '../agents/chat.ts'
 import { onRequest as stopOnRequest } from '../agents/stop.ts'
 import { onRequest as historyOnRequest } from '../agents/history.ts'
-import { onRequest as heartbeatOnRequest } from '../agents/heartbeat.ts'
 import { authToken, requireAuth, SELF_ID, type Env } from '../agents/_shared.ts'
 import { SELF_STATE_KEY } from '../agents/_state.ts'
 import {
@@ -162,14 +161,33 @@ describe('endpoint auth wiring', () => {
     assert.deepEqual(body.messages, [])
   })
 
-  test('POST /heartbeat stays public even with a token configured (no Bearer header)', async () => {
+  test('POST /chat with source=heartbeat follows /chat auth (401 without a Bearer header)', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: { lastActivityAt: 0, created: 1 } } })
+    injectBlobStoreForTesting(makeMockBlobStore())
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: authedEnv('secret'),
+      body: { message: '[system: heartbeat]', source: 'heartbeat' },
+    }))
+    assert.equal(res.status, 401)
+  })
+
+  test('POST /chat with source=heartbeat and the correct Bearer header runs the heartbeat', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: { lastActivityAt: 0, created: 1 } } })
     injectBlobStoreForTesting(makeMockBlobStore())
     mock.method(globalThis, 'fetch', async () => new Response(
       JSON.stringify(llmTextResponse('醒来，一切还好。')),
       { status: 200, headers: { 'content-type': 'application/json' } },
     ))
-    const res = await heartbeatOnRequest(makeContext({ store, env: authedEnv('secret') }))
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: authedEnv('secret'),
+      body: { message: '[system: heartbeat]', source: 'heartbeat' },
+      headers: { authorization: 'Bearer secret' },
+    }))
     assert.equal(res.status, 200)
+    const body = (await res.json()) as { ok: boolean; text: string }
+    assert.equal(body.ok, true)
+    assert.ok(body.text.includes('醒来，一切还好。'))
   })
 })

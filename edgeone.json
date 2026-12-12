@@ -8,8 +8,5 @@
     "sandbox": {
       "timeout": 300
     }
-  },
-  "schedules": [
-    { "name": "heartbeat", "cron": "0 3 * * *", "path": "/heartbeat", "method": "POST" }
-  ]
+  }
 }
