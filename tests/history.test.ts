@@ -334,3 +334,25 @@ describe('chatlog tools (registered in buildTools)', () => {
     assert.match(result.content, /真实用户问题/)
   })
 })
+
+describe('GET /history — OPTIONS preflight', () => {
+  test('returns 204 + CORS headers before any archive read', async () => {
+    // No blob injected: if the preflight fell through to the archive read it
+    // would degrade or error — the 204 short-circuit proves it never happens.
+    const res = await historyOnRequest(makeContext({ method: 'OPTIONS' }))
+    assert.equal(res.status, 204)
+    assert.equal(res.headers.get('access-control-allow-origin'), '*')
+    assert.equal(res.headers.get('access-control-allow-methods'), 'GET,POST,OPTIONS')
+    assert.equal(res.headers.get('access-control-allow-headers'), 'content-type,authorization')
+    assert.equal(res.headers.get('access-control-max-age'), '86400')
+  })
+
+  test('OPTIONS preflight bypasses auth', async () => {
+    const res = await historyOnRequest(makeContext({
+      env: { ALIVE_AUTH_TOKEN: 'secret' } as Env,
+      method: 'OPTIONS',
+    }))
+    assert.equal(res.status, 204)
+    assert.equal(res.headers.get('access-control-allow-origin'), '*')
+  })
+})

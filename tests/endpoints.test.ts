@@ -1375,6 +1375,45 @@ describe('POST /chat', () => {
     const body = (await res.json()) as { ok: boolean; error: string }
     assert.equal(body.error, CHAT_TIMEOUT_MESSAGE)
   })
+
+  test('OPTIONS preflight returns 204 + CORS headers and never runs the chat turn', async () => {
+    const store = makeMockStore()
+    let calls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1
+      return new Response(JSON.stringify(llmTextResponse('不应走到网关。')), { status: 200 })
+    })
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://localhost:5173',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'authorization,content-type',
+      },
+      body: { message: '预检不应被当作真实消息' },
+    }))
+
+    assert.equal(res.status, 204)
+    assert.equal(res.headers.get('access-control-allow-origin'), '*')
+    assert.equal(res.headers.get('access-control-allow-methods'), 'GET,POST,OPTIONS')
+    assert.equal(res.headers.get('access-control-allow-headers'), 'content-type,authorization')
+    assert.equal(res.headers.get('access-control-max-age'), '86400')
+    // The preflight must not touch the LLM, the store, or auth.
+    assert.equal(calls, 0, 'OPTIONS preflight must never reach the gateway')
+    assert.equal(store.messageLog.length, 0, 'OPTIONS preflight must not persist a message')
+  })
+
+  test('OPTIONS preflight bypasses auth (no Authorization header, still 204)', async () => {
+    const res = await chatOnRequest(makeContext({
+      env: { ...gatewayEnv(), ALIVE_AUTH_TOKEN: 'secret' } as Env,
+      method: 'OPTIONS',
+    }))
+    assert.equal(res.status, 204)
+    assert.equal(res.headers.get('access-control-allow-origin'), '*')
+  })
 })
 
 describe('POST /stop', () => {
@@ -1397,5 +1436,26 @@ describe('POST /stop', () => {
   test('runStop without utils reports not aborted', async () => {
     const result = await runStop(makeContext({}), 'eo-self')
     assert.equal(result.aborted, false)
+  })
+
+  test('OPTIONS preflight returns 204 + CORS headers before any body validation', async () => {
+    // Empty body on purpose: the preflight must short-circuit before the
+    // `conversation_id is required` 400 path.
+    const res = await stopOnRequest(makeContext({ method: 'OPTIONS', body: {} }))
+    assert.equal(res.status, 204)
+    assert.equal(res.headers.get('access-control-allow-origin'), '*')
+    assert.equal(res.headers.get('access-control-allow-methods'), 'GET,POST,OPTIONS')
+    assert.equal(res.headers.get('access-control-allow-headers'), 'content-type,authorization')
+    assert.equal(res.headers.get('access-control-max-age'), '86400')
+  })
+
+  test('OPTIONS preflight bypasses auth', async () => {
+    const res = await stopOnRequest(makeContext({
+      env: { ALIVE_AUTH_TOKEN: 'secret' } as Env,
+      method: 'OPTIONS',
+      body: {},
+    }))
+    assert.equal(res.status, 204)
+    assert.equal(res.headers.get('access-control-allow-origin'), '*')
   })
 })

@@ -32,6 +32,7 @@
 import {
   SELF_ID,
   asMakersContext,
+  corsPreflightResponse,
   errorResponse,
   jsonOk,
   requireAuth,
@@ -52,6 +53,9 @@ const HISTORY_MAX_LIMIT = 1_000
 
 export async function onRequest(context: any): Promise<Response> {
   const ctx = asMakersContext(context)
+  // CORS preflight (browser cross-origin GET with Authorization header) must be
+  // answered before auth/body handling — the preflight carries no credentials.
+  if (ctx.request?.method === 'OPTIONS') return corsPreflightResponse()
   const denied = requireAuth(ctx)
   if (denied) return denied
   try {
