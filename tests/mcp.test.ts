@@ -125,6 +125,23 @@ describe('parseMcpServers', () => {
     assert.equal(configs.length, 1)
     assert.equal(configs[0].url, 'https://a.test/mcp')
   })
+
+  test('S-2: parses an optional #token per server and strips it from the URL', () => {
+    const configs = parseMcpServers('https://a.test/mcp#secret,https://b.test/mcp,https://c.test/mcp#')
+    assert.equal(configs.length, 3)
+    assert.equal(configs[0].url, 'https://a.test/mcp')
+    assert.equal(configs[0].token, 'secret')
+    assert.equal(configs[1].url, 'https://b.test/mcp')
+    assert.equal(configs[1].token, undefined)
+    assert.equal(configs[2].url, 'https://c.test/mcp')
+    // An empty # suffix is treated as "no token" (undefined), not an empty string.
+    assert.equal(configs[2].token, undefined)
+  })
+
+  test('S-2: a URL with a token still rejects http: (token does not relax the SSRF guard)', () => {
+    const configs = parseMcpServers('http://127.0.0.1:8080/mcp#secret')
+    assert.equal(configs.length, 0)
+  })
 })
 
 describe('discoverMcpClients', () => {
@@ -243,6 +260,39 @@ describe('MCP tool execution (tools/call)', () => {
     const callReq = log.find((r) => r.method === 'tools/call')
     assert.equal(callReq?.headers['Mcp-Session-Id'], 'sess-2')
     assert.deepEqual(callReq?.body.params, { name: 'echo', arguments: { message: 'hi', count: 3 } })
+  })
+
+  test('S-2: sends Authorization: Bearer <token> on every request when configured', async () => {
+    const log: RecordedRequest[] = []
+    mock.method(globalThis, 'fetch', makeMcpFetch(
+      [{ url: 'https://mcp.test/secure', sessionId: 'sess-3', tools: [{ name: 'ping' }], callText: { ping: 'pong' } }],
+      log,
+    ))
+    const client = await connectMcpServer({ url: 'https://mcp.test/secure', name: 'mcp.test', token: 'sekrit' }, undefined, 500)
+    const result = await client.call('ping', {})
+    assert.equal(result.content, 'pong')
+
+    // initialize, notification and tools/list all carry the token.
+    for (const method of ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']) {
+      const req = log.find((r) => r.method === method)
+      assert.ok(req, `expected a request for ${method}`)
+      assert.equal(req.headers.Authorization, 'Bearer sekrit', `${method} must send the bearer token`)
+    }
+  })
+
+  test('S-2: the #token config path flows through discoverMcpClients', async () => {
+    const log: RecordedRequest[] = []
+    mock.method(globalThis, 'fetch', makeMcpFetch(
+      [{ url: 'https://mcp.test/secure', sessionId: 'sess-4', tools: [{ name: 'ping' }], callText: { ping: 'pong' } }],
+      log,
+    ))
+    const context = makeContext({ env: { ALIVE_MCP_SERVERS: 'https://mcp.test/secure#sekrit' } })
+    const clients = await discoverMcpClients(context, undefined, 500)
+    assert.equal(clients.length, 1)
+    assert.equal(clients[0].config.token, 'sekrit')
+    const result = await clients[0].call('ping', {})
+    assert.equal(result.content, 'pong')
+    assert.equal(log.find((r) => r.method === 'tools/call')?.headers.Authorization, 'Bearer sekrit')
   })
 
   test('truncates an oversized result to MCP_TOOL_RESULT_MAX + ellipsis', async () => {

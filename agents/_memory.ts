@@ -167,17 +167,19 @@ export async function getRecentMessages(context: MakersContext, conversationId: 
 
 /**
  * System-prompt guidance explaining that [system]-prefixed history rows are
- * system-originated (heartbeat wake triggers, compact summaries), never the
- * user. Injected after the persona block of heartbeat's DECISION_SYSTEM and
- * reused by chat so both endpoints share one explanation of heartbeat/compact
- * identity. The marker matches the store prefix `[system][heartbeat]` /
- * `[system][compact]` (see `withSystemIdentity`); the wire message from
- * cf-mcp (`[system: heartbeat]` / `[system: timer]`) is a different, inbound
- * trigger format and is not explained here.
+ * system-originated (heartbeat wake triggers, compact summaries, DND-blocked
+ * messages), never the user. Injected after the persona block of heartbeat's
+ * DECISION_SYSTEM and reused by chat so both endpoints share one explanation of
+ * heartbeat/compact/DND identity. The marker matches the store prefix
+ * `[system][heartbeat]` / `[system][compact]` / `[system][dnd]` (see
+ * `withSystemIdentity`); the wire message from cf-mcp (`[system: heartbeat]` /
+ * `[system: timer]`) is a different, inbound trigger format and is not
+ * explained here.
  */
 export const SYSTEM_HISTORY_GUIDANCE = [
   '历史消息里带 [system] 前缀的内容不是用户说的：',
   '- [system][heartbeat] …  是你自己的心跳触发，由系统自动发起',
+  '- [system][dnd] …        是免打扰期间被拦下的消息，系统替你收下了',
   '- [system][compact] …    是旧历史的压缩摘要',
   '没有 [system] 前缀的消息才是真实的对话（用户、你的回复、工具调用）。',
 ].join('\n')
@@ -337,12 +339,15 @@ function imageUserToText(parts: LlmContentPart[]): string {
  * Prefix a system-originated store row with an identity marker. A heartbeat
  * wake trigger keeps role 'user' and a compact summary keeps role 'assistant',
  * but both carry a `[system][...]` prefix so the model distinguishes auto-
- * generated history from real conversation. Ordinary user/assistant/tool rows
- * pass through unchanged.
+ * generated history from real conversation. DND-blocked rows (M-3) keep role
+ * 'user' but are marked `[system][dnd]` so the model sees they were intercepted
+ * by the quiet switch, not spoken by the user. Ordinary user/assistant/tool
+ * rows pass through unchanged.
  */
 function withSystemIdentity(message: StoreMessage, content: string): string {
   const kind = (message.metadata as { kind?: unknown } | undefined)?.kind
   if (kind === 'heartbeat') return `[system][heartbeat] ${content}`
+  if (kind === 'dnd-blocked') return `[system][dnd] ${content}`
   if (kind === 'summary') return `[system][compact] ${content}`
   return content
 }

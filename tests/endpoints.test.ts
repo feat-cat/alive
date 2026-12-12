@@ -937,6 +937,30 @@ describe('POST /chat', () => {
     assert.equal(calls, 0)
   })
 
+  test('L-7: rejects non-bitmap data: URLs like image/svg+xml', async () => {
+    const store = makeMockStore()
+    let calls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1
+      return new Response(JSON.stringify(llmTextResponse('x')), { status: 200 })
+    })
+
+    await assert.rejects(
+      runChat(makeContext({ store, env: gatewayEnv() as Env }), {
+        message: '看图',
+        images: ['data:image/svg+xml;base64,PHN2Zz4='],
+      }),
+      /data:image/,
+    )
+    // A raster data URL (png/jpeg/gif/webp) is still accepted.
+    const ok = await runChat(makeContext({ store, env: gatewayEnv() as Env }), {
+      message: '看图',
+      images: ['data:image/gif;base64,R0lGODlh'],
+    })
+    assert.equal(ok.reply, 'x')
+    assert.equal(calls, 1, 'only the gif turn reaches the gateway')
+  })
+
   test('rejects more than 3 images (P2-2)', async () => {
     const store = makeMockStore()
     let calls = 0

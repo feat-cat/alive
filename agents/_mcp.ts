@@ -34,10 +34,17 @@ export const MCP_TOOL_RESULT_MAX = 4_000
 export const MCP_ENV_VAR = 'ALIVE_MCP_SERVERS'
 
 export interface McpServerConfig {
-  /** Full server root URL (the value after the comma in ALIVE_MCP_SERVERS). */
+  /** Full server root URL (the value before `#` in ALIVE_MCP_SERVERS). */
   url: string
   /** Short server id used to prefix tool names (defaults to the URL host). */
   name: string
+  /**
+   * Optional bearer token (the value after `#` in ALIVE_MCP_SERVERS, e.g.
+   * `https://a.test/mcp#secret`). When set it is sent as
+   * `Authorization: Bearer <token>` on every request — cf-mcp's MCP_AUTH_TOKEN
+   * (S-2) and any other MCP server that expects a bearer token.
+   */
+  token?: string
 }
 
 /** One MCP tool mapped to alive's `LlmToolDef` shape (name/description/parameters). */
@@ -91,12 +98,25 @@ export function mcpErrorSummary(error: unknown): string {
  * Parse `ALIVE_MCP_SERVERS`. Empty / undefined -> `[]`. Comma-separated; each
  * segment is trimmed, validated as an http(s) URL, and invalid segments are
  * skipped (best-effort). `name` defaults to the URL host.
+ *
+ * Each segment may carry an optional bearer token after `#`
+ * (`https://host/path#token`), used for cf-mcp's MCP_AUTH_TOKEN (S-2). The
+ * token is stripped from the URL before connecting and stored in `token`. A
+ * fragment is otherwise ignored by HTTP, so this keeps existing plain-URL
+ * configs fully backward compatible.
  */
 export function parseMcpServers(envValue: string | undefined): McpServerConfig[] {
   if (typeof envValue !== 'string') return []
   const configs: McpServerConfig[] = []
   for (const raw of envValue.split(',')) {
-    const url = raw.trim()
+    const segment = raw.trim()
+    if (!segment) continue
+    // Split an optional `#token` tail. A URL may legitimately contain a `#`
+    // only for a fragment; MCP servers don't use fragments, so treating it as a
+    // token carrier is unambiguous and keeps the comma format intact.
+    const hashIndex = segment.indexOf('#')
+    const url = (hashIndex >= 0 ? segment.slice(0, hashIndex) : segment).trim()
+    const token = hashIndex >= 0 ? segment.slice(hashIndex + 1).trim() : ''
     if (!url) continue
     let hostname = ''
     try {
@@ -109,7 +129,7 @@ export function parseMcpServers(envValue: string | undefined): McpServerConfig[]
     } catch {
       continue // invalid URL — best-effort skip
     }
-    configs.push({ url, name: hostname || 'mcp' })
+    configs.push({ url, name: hostname || 'mcp', ...(token ? { token } : {}) })
   }
   return configs
 }
@@ -132,6 +152,7 @@ export async function mcpRpc(
   sessionId: string | undefined,
   signal?: AbortSignal,
   timeoutMs: number = MCP_DEFAULT_TIMEOUT_MS,
+  token?: string,
 ): Promise<{ result: unknown; sessionId?: string }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -145,6 +166,7 @@ export async function mcpRpc(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
       },
       body: JSON.stringify({
@@ -203,6 +225,7 @@ async function sendNotification(
   sessionId: string | undefined,
   signal: AbortSignal | undefined,
   timeoutMs: number,
+  token?: string,
 ): Promise<void> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -214,6 +237,7 @@ async function sendNotification(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
       },
       body: JSON.stringify({ jsonrpc: '2.0', method }),
@@ -243,10 +267,11 @@ async function callMcpTool(
   args: Record<string, unknown>,
   signal: AbortSignal | undefined,
   timeoutMs: number,
+  token?: string,
 ): Promise<McpCallResult> {
   const params: Record<string, unknown> = { name }
   if (args && Object.keys(args).length > 0) params.arguments = args
-  const rpc = await mcpRpc(url, 'tools/call', params, sessionId, signal, timeoutMs)
+  const rpc = await mcpRpc(url, 'tools/call', params, sessionId, signal, timeoutMs, token)
   const callResult = (rpc.result ?? {}) as { content?: unknown; isError?: unknown }
   const parts: string[] = []
   if (Array.isArray(callResult.content)) {
@@ -284,6 +309,7 @@ export async function connectMcpServer(
     undefined,
     signal,
     timeoutMs,
+    config.token,
   )
   const sessionId = init.sessionId
 
@@ -291,12 +317,12 @@ export async function connectMcpServer(
   // (some servers 404 it or don't respond). Awaiting it (with ignore) ensures
   // the server processes `initialized` before `tools/list`.
   try {
-    await sendNotification(config.url, 'notifications/initialized', sessionId, signal, timeoutMs)
+    await sendNotification(config.url, 'notifications/initialized', sessionId, signal, timeoutMs, config.token)
   } catch {
     /* best-effort */
   }
 
-  const list = await mcpRpc(config.url, 'tools/list', undefined, sessionId, signal, timeoutMs)
+  const list = await mcpRpc(config.url, 'tools/list', undefined, sessionId, signal, timeoutMs, config.token)
   const listResult = (list.result ?? {}) as { tools?: unknown }
   const rawTools = Array.isArray(listResult.tools) ? (listResult.tools as unknown[]) : []
   const tools: McpTool[] = []
@@ -318,7 +344,7 @@ export async function connectMcpServer(
     // NOTE: `call` must NOT capture the connect-time signal — the cached client
     // outlives the turn, and a stale aborted signal would poison every later
     // call. Each call receives its own signal (the running turn's) instead.
-    call: (name, args, callSignal) => callMcpTool(config.url, sessionId, name, args, callSignal, timeoutMs),
+    call: (name, args, callSignal) => callMcpTool(config.url, sessionId, name, args, callSignal, timeoutMs, config.token),
   }
   return client
 }

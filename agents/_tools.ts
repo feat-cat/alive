@@ -519,7 +519,7 @@ const SEARCH_TOOL: { name: string; description: string; parameters: Record<strin
     start_date: { type: 'string', description: 'YYYY-MM-DD（使用 start_date/end_date 时不要再传 time_range，二者互斥）' },
     end_date: { type: 'string', description: 'YYYY-MM-DD（使用 start_date/end_date 时不要再传 time_range，二者互斥）' },
   },
-  run: (tc, args) => executeWebSearch('', args),
+  run: (tc, args) => executeWebSearch('', args, tc.signal),
 }
 
 const FETCH_TOOL: ToolEntry = {
@@ -529,7 +529,7 @@ const FETCH_TOOL: ToolEntry = {
     urls: { type: 'array', description: '1-5 个要抓取的 URL（字符串数组，必填）', items: { type: 'string' } },
     max_chars: { type: 'number', description: '每页正文最多返回字符数（100-8000，默认 3000）' },
   },
-  run: (tc, args) => executeWebFetch('', args),
+  run: (tc, args) => executeWebFetch('', args, tc.signal),
 }
 
 const DOWNLOAD_TOOL: ToolEntry = {
@@ -539,7 +539,7 @@ const DOWNLOAD_TOOL: ToolEntry = {
     url: stringSchema('要下载的 http(s) URL（必填）'),
     blob_key: optionalString('存入 Blob 的 key（可选，默认按 URL 文件名生成）'),
   },
-  run: (tc, args) => executeWebDownload(tc.context, tc.conversationId, args),
+  run: (tc, args) => executeWebDownload(tc.context, tc.conversationId, args, tc.signal),
 }
 
 /**

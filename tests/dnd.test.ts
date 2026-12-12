@@ -24,6 +24,7 @@ import {
   isSourceBlocked,
   normalizeBlocked,
   resolveDndExpiry,
+  resolveRequestSource,
   sourceFromBody,
 } from '../agents/_dnd.ts'
 import { readInternalText, writeInternalText } from '../agents/_internal.ts'
@@ -128,6 +129,44 @@ describe('sourceFromBody (plan B: body.source only)', () => {
   test('message prefixes are NOT parsed (plan A is dead)', () => {
     assert.equal(sourceFromBody({ message: '[system: timer] 提醒', source: 'user' }), 'user')
     assert.equal(sourceFromBody({ message: '[system: timer] 提醒' }), 'user')
+  })
+})
+
+describe('resolveRequestSource (S-1 source trust model)', () => {
+  test('no ALIVE_SOURCE_TOKEN configured: body source is trusted (legacy/dev)', () => {
+    const context = makeContext({ env: {} })
+    assert.equal(resolveRequestSource(context, { source: 'heartbeat' }), 'heartbeat')
+    assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
+    assert.equal(resolveRequestSource(context, { source: 'user' }), 'user')
+  })
+  test('token configured + correct x-source-token header: source admitted', () => {
+    const context = makeContext({
+      env: { ALIVE_SOURCE_TOKEN: 'shhh' },
+      headers: { 'x-source-token': 'shhh' },
+    })
+    assert.equal(resolveRequestSource(context, { source: 'heartbeat' }), 'heartbeat')
+    assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
+    assert.equal(resolveRequestSource(context, { source: 'user' }), 'user')
+  })
+  test('token configured + missing/wrong header: downgraded to user', () => {
+    const noHeader = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' } })
+    assert.equal(resolveRequestSource(noHeader, { source: 'heartbeat' }), 'user')
+    assert.equal(resolveRequestSource(noHeader, { source: 'timer' }), 'user')
+
+    const wrongHeader = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' }, headers: { 'x-source-token': 'nope' } })
+    assert.equal(resolveRequestSource(wrongHeader, { source: 'heartbeat' }), 'user')
+    assert.equal(resolveRequestSource(wrongHeader, { source: 'timer' }), 'user')
+  })
+  test('header match is exact (case-sensitive) and header names are case-insensitive', () => {
+    const context = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' }, headers: { 'X-Source-Token': 'shhh' } })
+    assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
+    const upper = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' }, headers: { 'x-source-token': 'SHHH' } })
+    assert.equal(resolveRequestSource(upper, { source: 'timer' }), 'user')
+  })
+  test('user source passes through regardless of the token', () => {
+    const context = makeContext({ env: { ALIVE_SOURCE_TOKEN: 'shhh' } })
+    assert.equal(resolveRequestSource(context, { source: 'user' }), 'user')
+    assert.equal(resolveRequestSource(context, { message: 'hi' }), 'user')
   })
 })
 
@@ -253,6 +292,120 @@ describe('/chat DND gate', () => {
     assert.equal(users[0]?.content, '[system: timer] 提醒你喝水')
     assert.equal((users[0]?.metadata as Record<string, unknown>)?.source, 'timer')
     assert.equal((users[0]?.metadata as Record<string, unknown>)?.dndBlocked, true)
+  })
+
+  test('S-1: with ALIVE_SOURCE_TOKEN, a missing token header downgrades spoofed heartbeat to user', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    seedDnd(blob, ['heartbeat', 'user', 'timer']) // full block
+    injectBlobStoreForTesting(blob)
+    const gateway = mockGateway(llmTextResponse('在的'))
+
+    // Spoofed heartbeat with NO x-source-token → downgraded to user → blocked
+    // by the full-block DND (persisted, no LLM, no runHeartbeat).
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: { ...gatewayEnv(), ALIVE_SOURCE_TOKEN: 'shhh' } as Env,
+      body: { message: '[system: heartbeat] 唤醒', source: 'heartbeat' },
+    }))
+
+    assert.equal(res.status, 200)
+    const body = await res.json() as Record<string, unknown>
+    assert.equal(body.dnd, 'blocked')
+    assert.equal(body.source, 'user', 'spoofed heartbeat must downgrade to user')
+    assert.equal(gateway.calls, 0, 'no LLM call (blocked) and no heartbeat turn')
+  })
+
+  test('S-1: with ALIVE_SOURCE_TOKEN, a valid x-source-token admits the heartbeat', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    seedDnd(blob, ['timer']) // heartbeat NOT blocked
+    injectBlobStoreForTesting(blob)
+    // Heartbeat path calls the gateway internally; stub a text-only reply.
+    const gateway = mockGateway(llmTextResponse('heartbeat done'))
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: { ...gatewayEnv(), ALIVE_SOURCE_TOKEN: 'shhh' } as Env,
+      headers: { 'x-source-token': 'shhh' },
+      body: { message: '[system: heartbeat] 唤醒', source: 'heartbeat' },
+    }))
+
+    assert.equal(res.status, 200)
+    const body = await res.json() as Record<string, unknown>
+    assert.ok(body.text !== undefined, 'a heartbeat turn ran (text present)')
+    assert.notEqual(body.dnd, 'blocked')
+  })
+
+  test('S-1: without ALIVE_SOURCE_TOKEN the body source is trusted (legacy/dev)', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    seedDnd(blob, ['timer']) // heartbeat NOT blocked
+    injectBlobStoreForTesting(blob)
+    const gateway = mockGateway(llmTextResponse('heartbeat done'))
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '[system: heartbeat] 唤醒', source: 'heartbeat' },
+    }))
+
+    assert.equal(res.status, 200)
+    const body = await res.json() as Record<string, unknown>
+    assert.ok(body.text !== undefined, 'a heartbeat turn ran without the token (legacy)')
+    assert.notEqual(body.dnd, 'blocked')
+  })
+
+  test('M-3: a blocked message is persisted with kind=dnd-blocked (not user)', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    seedDnd(blob, ['timer'])
+    injectBlobStoreForTesting(blob)
+    const gateway = mockGateway(llmTextResponse('不应出现'))
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '[system: timer] 提醒你喝水', source: 'timer' },
+    }))
+    assert.equal(res.status, 200)
+
+    const row = store.messageLog.find((m) => m.role === 'user')
+    assert.ok(row)
+    assert.equal((row.metadata as Record<string, unknown>)?.kind, 'dnd-blocked')
+    // chatlog archive label carries the same kind.
+    const raw = blob.blobMap.get('chatlog/' + new Date().toISOString().slice(0, 10) + '.jsonl') ?? ''
+    assert.ok(raw.includes('"kind":"dnd-blocked"'), 'chatlog record uses kind=dnd-blocked')
+  })
+
+  test('M-3: a blocked message is NOT a merge candidate for the next user turn', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    seedDnd(blob, ['timer'])
+    injectBlobStoreForTesting(blob)
+    const gateway = mockGateway(llmTextResponse('不应出现'))
+
+    // Block a timer message (persists as dnd-blocked).
+    await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '[system: timer] 提醒', source: 'timer' },
+    }))
+    // Clear DND and send a REAL user message; it must get its own turn (not
+    // merge with the blocked row).
+    seedDnd(blob, []) // no blocked sources
+    const gateway2 = mockGateway(llmTextResponse('在的'))
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '在吗', stream: false },
+    }))
+    assert.equal(res.status, 200)
+    assert.equal(gateway2.calls, 1)
+    // Both user rows exist: the blocked one and the real one.
+    const userRows = store.messageLog.filter((m) => m.role === 'user')
+    assert.equal(userRows.length, 2)
+    assert.ok(userRows.some((m) => (m.metadata as Record<string, unknown>)?.kind === 'dnd-blocked'))
   })
 
   test('a blocked user message (full block) is also swallowed', async () => {

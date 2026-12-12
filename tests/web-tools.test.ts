@@ -263,6 +263,49 @@ describe('executeWebFetch native fetch + local extraction', () => {
     assert.equal(result.isError, true)
     assert.match(result.content, /HTTP 500/)
   })
+
+  test('M-1: manually follows a public redirect to a public target', async () => {
+    const seen: string[] = []
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      const url = String(input)
+      seen.push(url)
+      if (url === 'https://example.com/start') {
+        return new Response(null, { status: 302, headers: { location: 'https://example.com/target' } })
+      }
+      return new Response('<html><body><p>landed</p></body></html>', { status: 200 })
+    })
+    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/start'] })
+    assert.equal(result.isError, undefined)
+    assert.match(result.content, /landed/)
+    assert.deepEqual(seen, ['https://example.com/start', 'https://example.com/target'])
+  })
+
+  test('M-1: a redirect into a private/loopback target is blocked (SSRF bypass)', async () => {
+    let fetchCalls = 0
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      fetchCalls += 1
+      const url = String(input)
+      if (url === 'https://public.example/start') {
+        return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/internal' } })
+      }
+      return new Response('x', { status: 200 })
+    })
+    const result = await executeWebFetch(API_KEY, { urls: ['https://public.example/start'] })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /private\/loopback|blocked/)
+    assert.equal(fetchCalls, 1, 'the private target must never be fetched')
+  })
+
+  test('M-1: a redirect chain longer than 3 hops is rejected', async () => {
+    mock.method(globalThis, 'fetch', async (input: unknown) => {
+      const url = String(input)
+      const n = Number(url.slice(-1))
+      return new Response(null, { status: 302, headers: { location: `https://example.com/${n + 1}` } })
+    })
+    const result = await executeWebFetch(API_KEY, { urls: ['https://example.com/0'] })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /redirects/)
+  })
 })
 
 describe('executeWebDownload', () => {

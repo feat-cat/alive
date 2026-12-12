@@ -89,7 +89,7 @@ import {
   type ActiveTurn,
 } from './_memory.ts'
 import { buildTools, buildToolsAsync, formatDeclinedContent } from './_tools.ts'
-import { isSourceBlocked, sourceFromBody, type DndSource } from './_dnd.ts'
+import { isSourceBlocked, resolveRequestSource, sourceFromBody, type DndSource } from './_dnd.ts'
 import { runHeartbeat } from './heartbeat.ts'
 
 // Generous budget for interactive chat: the user is present and can stop the
@@ -117,8 +117,11 @@ const MAX_VISION_ATTEMPTS = 2
 const MAX_IMAGES_PER_REQUEST = 3
 /** Max decoded size per image (4MB — a base64 string of ~5.6M chars). */
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
-/** Every image must be a local `data:image/...;base64,...` URL. */
-const IMAGE_DATA_URL_RE = /^data:image\/[a-z0-9.+-]+;base64,/i
+/** Every image must be a local `data:image/...;base64,...` URL. L-7: only
+ * raster formats the gateway/models support (png|jpe?g|gif|webp) are accepted —
+ * non-bitmap MIME types like `image/svg+xml` are rejected to match the media
+ * helpers in `_blob-tools.ts`. */
+const IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp);base64,/i
 
 /**
  * Chat-only system-prompt section: "someone is talking to you right now".
@@ -964,7 +967,8 @@ async function detectMergeWithLastUser(
 
 /**
  * The most recent real user row (role:'user', not a heartbeat trigger / compact
- * summary). Used as merge candidate A. Store read failures degrade to null.
+ * summary / DND-blocked message). Used as merge candidate A. Store read
+ * failures degrade to null.
  */
 async function findLastUserMessage(
   context: MakersContext,
@@ -980,7 +984,7 @@ async function findLastUserMessage(
     for (const message of messages) {
       if (message.role !== 'user') continue
       const kind = (message.metadata as { kind?: unknown } | undefined)?.kind
-      if (kind === 'heartbeat' || kind === 'summary') continue
+      if (kind === 'heartbeat' || kind === 'summary' || kind === 'dnd-blocked') continue
       return message
     }
   } catch {
@@ -1071,11 +1075,16 @@ export async function onRequest(context: any): Promise<Response> {
     const images = validateImages(imagesValue(ctx))
     if (!message.trim() && images.length === 0) throw new Error('message is required and must not be empty.')
     const conversationId = resolveConversationId(ctx, SELF_ID)
-    // DND gate (plan B — ONLY the body `source` field decides): a blocked
-    // source (user/heartbeat/timer) is persisted into context but NOT answered
-    // now — no LLM call, no stream. cf-mcp only checks res.ok, so a 200 JSON
-    // acknowledgement is the correct swallow-and-confirm shape.
-    const source = sourceFromBody(ctx.request?.body)
+    // DND gate (plan B — ONLY the body `source` field decides, S-1 trust-gated):
+    // a blocked source (user/heartbeat/timer) is persisted into context but NOT
+    // answered now — no LLM call, no stream. cf-mcp only checks res.ok, so a 200
+    // JSON acknowledgement is the correct swallow-and-confirm shape.
+    //
+    // S-1 trust model: when ALIVE_SOURCE_TOKEN is configured, `timer`/`heartbeat`
+    // in the body are only admitted if the request also carries a matching
+    // `x-source-token`; otherwise they downgrade to `user` (no DND bypass, no
+    // spoofed heartbeat). Unconfigured = legacy behavior (body is trusted).
+    const source = resolveRequestSource(ctx, ctx.request?.body)
     if (await isSourceBlocked(ctx, source)) {
       await persistBlockedMessage(ctx, conversationId, message, images, source)
       return jsonOk({ dnd: 'blocked', source })
@@ -1117,6 +1126,12 @@ export async function onRequest(context: any): Promise<Response> {
  * a blocked source is never "answered", so it must not be treated as a resend
  * candidate nor start (or interrupt) a turn. The source travels in the chatlog
  * metadata so the next model turn can see where it came from.
+ *
+ * M-3: the row uses a dedicated `kind: 'dnd-blocked'` (store metadata AND
+ * chatlog label) instead of `'user'`, so the merge detector never mistakes a
+ * blocked message for a resend candidate and `loadMessages` renders it with the
+ * `[system][dnd]` identity prefix. The role stays `'user'` so it still enters
+ * the model context with the next user turn.
  */
 async function persistBlockedMessage(
   context: MakersContext,
@@ -1134,8 +1149,8 @@ async function persistBlockedMessage(
     'user',
     storeContent,
     {
-      kind: 'user',
-      metadata: { kind: 'user', source, dndBlocked: true, ...(hasImages ? { hasImage: true } : {}) },
+      kind: 'dnd-blocked',
+      metadata: { kind: 'dnd-blocked', source, dndBlocked: true, ...(hasImages ? { hasImage: true } : {}) },
     },
   )
 }

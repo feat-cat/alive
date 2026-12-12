@@ -491,9 +491,10 @@ function gatewayHeaders(gateway: GatewayEnv, conversationId: string, accept: str
     authorization: `Bearer ${gateway.apiKey}`,
     'content-type': 'application/json',
     accept,
-    // See the header note at the top of this file: deepseek-harness template
-    // header for the Makers AI Gateway; delete if deployment proves the
-    // gateway does not need it.
+    // `x-gateway-quota-bypass: true` is inherited from the deepseek-harness
+    // template and documented in README "已知限制" as UNVERIFIED against the
+    // real gateway — keep it until deployment proves the gateway rejects or
+    // ignores it, then delete this line.
     'x-gateway-quota-bypass': 'true',
     'makers-conversation-id': conversationId,
   }

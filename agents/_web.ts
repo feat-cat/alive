@@ -80,12 +80,20 @@ async function waitForWebRetry(ms: number): Promise<void> {
  * transient failures (429/5xx/network TypeError) up to `WEB_RETRY_MAX` times
  * with the configured backoff. Non-retryable statuses (400/401/403/…) return
  * immediately. On retryable exhaustion the last thrown error is rethrown.
+ *
+ * M-4: an optional external `signal` is merged into the per-attempt controller,
+ * so a caller abort (e.g. the chat turn timeout) stops the request even while
+ * the internal `REQUEST_TIMEOUT_MS` still has time left — the earlier of the
+ * two signals always wins.
  */
-async function webFetch(url: string, init: RequestInit): Promise<Response> {
+async function webFetch(url: string, init: RequestInit, externalSignal?: AbortSignal): Promise<Response> {
   let lastError: unknown = null
   for (let attemptIndex = 0; ; attemptIndex += 1) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    const onExternalAbort = () => controller.abort()
+    if (externalSignal?.aborted) controller.abort()
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
     try {
       const response = await fetch(url, { ...init, signal: controller.signal })
       if (response.ok || !isRetryableWebStatus(response.status) || attemptIndex >= WEB_RETRY_MAX) {
@@ -100,6 +108,7 @@ async function webFetch(url: string, init: RequestInit): Promise<Response> {
       lastError = error
     } finally {
       clearTimeout(timer)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
     }
     const delay = activeWebBackoff[attemptIndex] ?? activeWebBackoff[activeWebBackoff.length - 1] ?? 0
     await waitForWebRetry(delay)
@@ -226,12 +235,48 @@ function formatSearchResults(query: string, payload: AnySearchResponse): string 
  * Fetch a URL with a 30s timeout and return its body as text. Never throws —
  * callers receive `{ ok: false, error }` instead (the alive tool iron rule).
  * The response body is limited to `WEB_FETCH_BODY_LIMIT` (1MB, truncated).
+ *
+ * SSRF redirect hardening (M-1): redirects are followed MANUALLY (up to
+ * `WEB_REDIRECT_MAX` hops) instead of trusting `redirect: 'follow'`. Each hop's
+ * target is validated with `isPrivateUrl` before the next request, so a public
+ * URL that redirects into an internal/loopback/metadata address is rejected.
+ * A redirect that cannot be followed safely is reported as an error.
  */
-async function fetchPageText(url: string): Promise<{ ok: true; text: string; contentType: string | null } | { ok: false; error: string }> {
+const WEB_REDIRECT_MAX = 3
+
+async function fetchPageText(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true; text: string; contentType: string | null } | { ok: false; error: string }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const onExternalAbort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  signal?.addEventListener('abort', onExternalAbort, { once: true })
   try {
-    const response = await fetch(url, { headers: WEB_FETCH_HEADERS, redirect: 'follow', signal: controller.signal })
+    let current = url
+    let response: Response
+    for (let hop = 0; ; hop += 1) {
+      if (hop > 0) {
+        // A later hop must also pass the SSRF guard before we connect to it.
+        if (isPrivateUrl(current)) {
+          return { ok: false, error: `blocked: redirect target is a private/loopback URL (${current})` }
+        }
+      }
+      response = await fetch(current, { headers: WEB_FETCH_HEADERS, redirect: 'manual', signal: controller.signal })
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location')
+        if (!location) {
+          return { ok: false, error: `HTTP ${response.status} redirect with no location header` }
+        }
+        if (hop >= WEB_REDIRECT_MAX) {
+          return { ok: false, error: `too many redirects (max ${WEB_REDIRECT_MAX})` }
+        }
+        current = new URL(location, current).toString()
+        continue
+      }
+      break
+    }
     if (!response.ok) {
       return { ok: false, error: `HTTP ${response.status}${response.statusText ? ` (${response.statusText})` : ''}` }
     }
@@ -250,6 +295,7 @@ async function fetchPageText(url: string): Promise<{ ok: true; text: string; con
     }
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
@@ -300,7 +346,11 @@ function extractTitle(html: string): string | null {
   return decodeHtmlEntities(stripRemainingTags(match[1])).trim() || null
 }
 
-export async function executeWebSearch(_apiKey: string, args: Record<string, unknown>): Promise<ToolResult> {
+export async function executeWebSearch(
+  _apiKey: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ToolResult> {
   try {
     const query = typeof args.query === 'string' ? args.query.trim() : ''
     if (!query) return { content: 'Tool "web_search" requires a non-empty "query" argument.', isError: true }
@@ -353,7 +403,7 @@ export async function executeWebSearch(_apiKey: string, args: Record<string, unk
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
-      })
+      }, signal)
     } catch (error) {
       const isTimeout = error instanceof Error && error.name === 'AbortError'
       const message = isTimeout
@@ -382,7 +432,11 @@ export async function executeWebSearch(_apiKey: string, args: Record<string, unk
  * Fetch up to 5 public URLs directly with EdgeOne's runtime fetch and strip the
  * HTML to text locally — no API key needed. SSRF guard is retained.
  */
-export async function executeWebFetch(_apiKey: string, args: Record<string, unknown>): Promise<ToolResult> {
+export async function executeWebFetch(
+  _apiKey: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ToolResult> {
   try {
     if (!Array.isArray(args.urls) || args.urls.length === 0) {
       return { content: `Tool "web_fetch" requires "urls" to be a non-empty array of ${MIN_URLS}-${MAX_URLS} URL strings.`, isError: true }
@@ -421,7 +475,7 @@ export async function executeWebFetch(_apiKey: string, args: Record<string, unkn
     let anyOk = false
     for (const raw of urls) {
       const url = raw.trim()
-      const page = await fetchPageText(url)
+      const page = await fetchPageText(url, signal)
       if (!page.ok) {
         lines.push(`- [${url}] failed: ${page.error}`)
         continue
@@ -452,6 +506,7 @@ export async function executeWebDownload(
   context: MakersContext,
   conversationId: string,
   args: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ToolResult> {
   try {
     const rawUrl = typeof args.url === 'string' ? args.url.trim() : ''
@@ -485,8 +540,39 @@ export async function executeWebDownload(
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    const onExternalAbort = () => controller.abort()
+    if (signal?.aborted) controller.abort()
+    signal?.addEventListener('abort', onExternalAbort, { once: true })
     try {
-      const response = await fetch(rawUrl, { headers: WEB_FETCH_HEADERS, redirect: 'follow', signal: controller.signal })
+      // M-1 redirect hardening: follow redirects manually (max 3 hops) and
+      // validate every hop with isPrivateUrl, so a public URL that redirects
+      // into the internal network is refused before the body is downloaded.
+      let current = rawUrl
+      let response: Response
+      for (let hop = 0; ; hop += 1) {
+        if (hop > 0 && isPrivateUrl(current)) {
+          return {
+            content: `Web download failed: blocked redirect target (private/loopback URL) ${current}`,
+            isError: true,
+          }
+        }
+        response = await fetch(current, { headers: WEB_FETCH_HEADERS, redirect: 'manual', signal: controller.signal })
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location')
+          if (!location) {
+            return {
+              content: `Web download failed: HTTP ${response.status} redirect with no location header.`,
+              isError: true,
+            }
+          }
+          if (hop >= WEB_REDIRECT_MAX) {
+            return { content: `Web download failed: too many redirects (max ${WEB_REDIRECT_MAX}).`, isError: true }
+          }
+          current = new URL(location, current).toString()
+          continue
+        }
+        break
+      }
       if (!response.ok) {
         return {
           content: `Web download failed: HTTP ${response.status}${response.statusText ? ` (${response.statusText})` : ''}.`,
@@ -530,6 +616,7 @@ export async function executeWebDownload(
       return { content: message, isError: true }
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onExternalAbort)
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

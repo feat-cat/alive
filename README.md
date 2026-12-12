@@ -172,7 +172,8 @@ If you have production `.md` chatlog data you want to keep:
 | `AI_GATEWAY_BASE_URL`| Yes               | AI Gateway base URL (auto-injected)             |
 | `AI_GATEWAY_MODEL`   | No                | Model name, default `@makers/deepseek-v4-flash`. Optional `[1m]`/`[256k]` context-window marker (auto-compact trigger; stripped before it is sent as `model`) and/or `:none\|:low\|:medium\|:high\|:max` suffix controlling `reasoning_effort` (`:none` disables thinking; the suffix is stripped too). Both may combine in any order, e.g. `@makers/deepseek-v4.1-flash[1m]:low`. Without a window marker the default context window is 256k |
 | `ALIVE_TZ`           | No                | IANA timezone for the wall clock shown to the AI (e.g. `Asia/Shanghai`); unset = function-local timezone. EdgeOne Functions run in UTC, so for Beijing time set `ALIVE_TZ=Asia/Shanghai` |
-| `ALIVE_AUTH_TOKEN`   | No                | Optional bearer token; when set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>`. Unset = open (local dev) |
+| `ALIVE_AUTH_TOKEN`   | No                | Optional bearer token; when set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>`. Unset = open (local dev). **Required for any public deployment** |
+| `ALIVE_SOURCE_TOKEN` | No                | Optional shared secret (pair with cf-mcp's `SOURCE_TOKEN`). When set, `/chat` only admits `source: timer\|heartbeat` with a matching `x-source-token` header (S-1 DND trust). Unset = legacy behavior (body `source` trusted) |
 
 > Every env var is read through `context.env` via `envString`, except `ALIVE_TZ`, which `readTimeZone()` reads from `process.env` (EdgeOne Functions exposes `env set` values there on the Node runtime).
 
@@ -180,15 +181,36 @@ If you have production `.md` chatlog data you want to keep:
 
 Set `ALIVE_AUTH_TOKEN` to protect the **user-facing** endpoints: `/chat`, `/history` and `/stop` then require `Authorization: Bearer <token>` (exact, case-sensitive comparison). Unset or empty keeps everything open — the default for local development.
 
-> **Public deployment warning:** `/history` and the `chatlog_*` tools read the
-> FULL archive, including assistant `reasoningContent` (DeepSeek thinking) —
-> the agent's private internal monologue. If you deploy to a public URL without
-> `ALIVE_AUTH_TOKEN`, **any anonymous caller can retrieve the agent's private
-> thinking and its entire conversation history**. This is a new exposure surface
-> (heartbeat + archive + thinking). For any public deployment: set
-> `ALIVE_AUTH_TOKEN`, configure gateway-level auth in front of the whole
+> **REQUIRED for any public deployment.** `/history` and the `chatlog_*`
+> tools read the FULL archive, including assistant `reasoningContent` (DeepSeek
+> thinking) — the agent's private internal monologue. If you deploy to a public
+> URL without `ALIVE_AUTH_TOKEN`, **any anonymous caller can retrieve the
+> agent's private thinking and its entire conversation history**. This is a new
+> exposure surface (heartbeat + archive + thinking). For any public deployment:
+> set `ALIVE_AUTH_TOKEN`, configure gateway-level auth in front of the whole
 > function, or remove the `schedules` entry from `edgeone.json` so the agent
 > never runs unattended.
+
+> **ALIVE_AUTH_TOKEN also guards `source` spoofing.** Without it, an anonymous
+> caller can POST `/chat` with `{ "source": "heartbeat" }` to force a heartbeat
+> LLM turn, or `{ "source": "timer" }` to bypass DND. Combined with
+> `ALIVE_SOURCE_TOKEN` (below) the machine-originated sources are additionally
+> pinned to cf-mcp, so a compromised/absent bearer token alone can no longer
+> spoof them.
+
+## Optional source-token trust (S-1)
+
+`ALIVE_SOURCE_TOKEN` is a shared secret you also configure on cf-mcp as its
+`SOURCE_TOKEN` secret. When set, `/chat` only admits `source: timer|heartbeat`
+in the body **if the request also carries `x-source-token` equal to the secret**;
+otherwise the source is downgraded to `user` (the message is treated as a normal
+chat, DND cannot be bypassed, and no heartbeat is forced). cf-mcp sends the
+header automatically when its `SOURCE_TOKEN` is configured.
+
+**REQUIRED for any public deployment that uses cf-mcp timer/heartbeat.** With
+both secrets set, only cf-mcp (the holder of `SOURCE_TOKEN`) can trigger
+heartbeat/timer-class messages. Unset = legacy behavior: the body `source` field
+is trusted as-is — fine for local dev, unsafe on a public URL.
 
 `/heartbeat` is deliberately **not** gated: EdgeOne schedules wake the agent without carrying a token, so requiring auth there would silently kill the autonomous loop. The trade-off is that a public `/heartbeat` can be POSTed by anyone — cost stays bounded (one daily wake on the free plan; pure-thinking turns rarely touch the sandbox), but it does let anyone trigger a single LLM turn. `/heartbeat-check` follows the same rule: it is a manual diagnostics trigger (GET) that runs one heartbeat, so it stays public too (a manual curl should not need a token just to verify the heartbeat works). If you need to lock them down completely, remove the `schedules` entry from `edgeone.json` (the agent simply stops waking) or place gateway-level auth in front of the whole function.
 
