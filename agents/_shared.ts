@@ -161,8 +161,6 @@ export interface MakersContext {
   request?: {
     body?: unknown
     headers?: Record<string, string | string[] | undefined>
-    /** HTTP method as seen by the platform entry (`GET` / `POST` / `OPTIONS`…). */
-    method?: string
     signal?: AbortSignal
     url?: string
   }
@@ -356,25 +354,6 @@ const CORS_HEADERS = {
   'access-control-allow-methods': 'GET,POST,OPTIONS',
   'access-control-allow-headers': 'content-type,authorization',
 } as const
-
-/**
- * CORS preflight (OPTIONS) response: `204 No Content` + the shared CORS headers
- * plus a preflight cache so the browser reuses the result instead of firing an
- * OPTIONS before every cross-origin call that carries an `Authorization` header
- * (the web frontend sends `Authorization: Bearer <ALIVE_AUTH_TOKEN>`). Every
- * HTTP entry (`onRequest` in chat/history/stop) returns this BEFORE any auth /
- * body handling — a preflight carries no credentials and must never 401.
- */
-export function corsPreflightResponse(): Response {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      ...CORS_HEADERS,
-      'access-control-max-age': '86400',
-      'cache-control': 'no-store',
-    },
-  })
-}
 
 export function jsonError(status: number, message: string, extra?: Record<string, unknown>): Response {
   return Response.json({ ok: false, error: message, ...extra }, {

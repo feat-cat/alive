@@ -232,8 +232,6 @@ export interface MakeContextOptions {
   body?: unknown
   headers?: Record<string, string | string[] | undefined>
   url?: string
-  /** Request HTTP method (defaults to unset — endpoints treat it as the real verb). */
-  method?: string
   abortActiveRun?: (conversationId: string) => Promise<{ aborted?: boolean } | undefined>
 }
 
@@ -245,7 +243,6 @@ export function makeContext(options: MakeContextOptions = {}): MakersContext {
     request: {
       body: options.body,
       headers: options.headers ?? {},
-      method: options.method,
       signal: new AbortController().signal,
       ...(options.url ? { url: options.url } : {}),
     },

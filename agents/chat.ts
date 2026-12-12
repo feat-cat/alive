@@ -43,7 +43,6 @@ import {
   TOOL_RESULT_CONTEXT_BUDGET,
   asMakersContext,
   clampText,
-  corsPreflightResponse,
   createSSEResponse,
   errorResponse,
   jsonOk,
@@ -1068,10 +1067,6 @@ function isNonEmptyString(value: unknown): value is string {
 
 export async function onRequest(context: any): Promise<Response> {
   const ctx = asMakersContext(context)
-  // CORS preflight (browser cross-origin POST/SSE with Authorization header)
-  // must be answered before auth/body handling — the preflight carries no
-  // credentials and must never 401.
-  if (ctx.request?.method === 'OPTIONS') return corsPreflightResponse()
   const denied = requireAuth(ctx)
   if (denied) return denied
   const signal = ctx.request?.signal

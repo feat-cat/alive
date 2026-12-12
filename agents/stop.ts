@@ -8,7 +8,6 @@
 import {
   asMakersContext,
   bodyValue,
-  corsPreflightResponse,
   errorResponse,
   jsonError,
   jsonOk,
@@ -27,9 +26,6 @@ export async function runStop(context: MakersContext, conversationId: string): P
 
 export async function onRequest(context: any): Promise<Response> {
   const ctx = asMakersContext(context)
-  // CORS preflight (browser cross-origin POST with Authorization header) must be
-  // answered before auth/body handling — the preflight carries no credentials.
-  if (ctx.request?.method === 'OPTIONS') return corsPreflightResponse()
   const denied = requireAuth(ctx)
   if (denied) return denied
   try {
