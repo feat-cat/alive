@@ -55,7 +55,7 @@ curl https://<你的部署域名>/history?days=30 -H 'makers-conversation-id: eo
 
 ## 已知限制
 
-- **不支持浏览器跨域直连**：EdgeOne 平台层拦截 OPTIONS 预检，`/chat` 等端点未处理，浏览器前端直连会失败。要用浏览器前端请经本地代理（`web/server.mjs`）或让网关层放行。
+- **不支持浏览器跨域直连**：EdgeOne 平台层拦截 OPTIONS 预检，`/chat` 等端点未处理，浏览器前端直连会失败。要用浏览器前端请经本地代理或让网关层放行。
 - **`x-gateway-quota-bypass` 头待确认**——每次 AI Gateway 请求都带 `x-gateway-quota-bypass: true`（继承自 deepseek-harness 模板）。真实网关是否需要它未验证；部署确认它被忽略后，删除 `agents/_llm.ts` 里这一行。
 
 ## 开发

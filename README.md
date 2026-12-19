@@ -55,7 +55,7 @@ Alternatively, click the **Deploy with EdgeOne Makers** button at the top, or fo
 
 ## Known limitations
 
-- **Browser cross-origin direct calls are not supported.** The alive endpoints don't handle OPTIONS preflight (the EdgeOne platform layer intercepts them), so calling `/chat` etc. directly from a browser frontend fails. Use a local proxy (`web/server.mjs`) or let your gateway allowlist the request instead.
+- **Browser cross-origin direct calls are not supported.** The alive endpoints don't handle OPTIONS preflight (the EdgeOne platform layer intercepts them), so calling `/chat` etc. directly from a browser frontend fails. Use a local proxy or let your gateway allowlist the request instead.
 - **`x-gateway-quota-bypass` header pending confirmation** — every AI Gateway request carries `x-gateway-quota-bypass: true` (inherited from the deepseek-harness template). Whether the real gateway needs it is unverified; if deployment proves it's ignored, delete that header in `agents/_llm.ts`.
 
 ## Development
