@@ -25,7 +25,7 @@
 | `$MEMORY` | MEMORY.md 内容（clamp 6K） |
 | `$LAST_ACTIVITY` | 距上次活动（"X 分钟前 / X 小时前 / 从未"，仅 heartbeat 触发消息使用） |
 
-**fallback 默认**：`_prompts.ts` 的 `DEFAULTS` 与 `prompts.json` 当前值严格一致；若 `prompts.json` 字段缺失或不是字符串，`prompt(key)` 回落到内置默认——用户改动永远不 crash。
+**fallback 默认**：`_prompts.ts` 的 `DEFAULTS` 与 `prompts.json` 当前值严格一致；若 `prompts.json` **字段**缺失或不是字符串，`prompt(key)` 回落到内置默认——字段级缺失/损坏自动兜底。若 JSON **整体语法错误**则无法兜底：构建/部署会失败（`npm run typecheck` 或构建时可发现），改完后建议本地先跑一次 `node -e "JSON.parse(require('fs').readFileSync('prompts.json','utf8'))"` 校验。
 
 **改法建议**：直接编辑 `prompts.json` 里对应字段的字符串。`\n` 在 JSON 里是换行；中文文案保持和现有内容同风格的示范式/短句写法即可。测试与改前验证：`npm run typecheck && npm test`。
 
@@ -135,7 +135,7 @@ curl -X POST https://<你的部署域名>/stop -H 'makers-conversation-id: eo-se
 当前 `edgeone.json` **没有 `schedules` 字段**。让 agent 自主唤醒的方式：
 
 1. **EdgeOne Makers 控制台**配置定时任务，周期性 POST 上述 heartbeat 请求；
-2. 用 **cf-mcp**（`ALIVE_MCP_SERVERS` 指向的定时服务器）发 `source: timer` / `source: heartbeat` 消息；
+2. 用 **alive-timekit-mcp**（`ALIVE_MCP_SERVERS` 指向的定时服务器）发 `source: timer` / `source: heartbeat` 消息；
 3. 用外部 cron（如 GitHub Actions）定时 curl。
 
 > 免费版 schedules 最小间隔为 1 天；更高频率需要付费版或外部 cron。想"完全不动"就让 agent 别被唤醒——不配任何定时，它只在你主动 POST `/chat` 时醒。

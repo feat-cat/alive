@@ -87,7 +87,7 @@ function timeAgo(ts: number): string {
 /**
  * Heartbeat semantics — what a wake-up means and how to read the trigger line
  * the AI sees at every wake. `[system: heartbeat]` is the inbound trigger
- * format from cf-mcp, a gentle system nudge rather than a message to reply to.
+ * format from alive-timekit-mcp, a gentle system nudge rather than a message to reply to.
  *
  * The full heartbeat system prompt (speaking-style demo + these semantics + the
  * "只属于你的现实" list + the solitude framing + the history-marker explanation)
@@ -109,7 +109,7 @@ const REPLY_USER_TRIGGER_OPENING = prompt('HEARTBEAT_REPLY_USER')
 const SOLITUDE_TRIGGER_OPENING = prompt('HEARTBEAT_SOLITUDE')
 
 /**
- * Build the heartbeat trigger message. It mimics the cf-mcp inbound wire format
+ * Build the heartbeat trigger message. It mimics the alive-timekit-mcp inbound wire format
  * (`[system: heartbeat]` + a `time:` line) so every wake reads the same way,
  * then appends the mode-specific guidance. In reply-user mode the opening line
  * switches to "answer the person waiting" and the closing guidance tells the AI

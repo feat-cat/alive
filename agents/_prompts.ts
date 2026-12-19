@@ -6,7 +6,8 @@
  * NEVER read from the filesystem at runtime) so a clone can edit its own
  * wording. Reads go through `prompt(key)`, which falls back to the in-code
  * default below whenever the JSON is missing a field or carries a non-string
- * value — a user edit must never crash the agent.
+ * value — field-level edits can never crash the agent. (A syntactically
+ * invalid JSON file is NOT recoverable: it breaks the build/deploy.)
  *
  * Placeholders: prompt texts may carry `$NAME` markers (e.g. `$TIME`,
  * `$MEMORY`, `$LAST_ACTIVITY`). Fill them with `replacePrompt(str, vars)`.
@@ -31,9 +32,14 @@ export type PromptKey =
  * In-code fallback defaults. These MUST mirror `prompts.json`'s current values
  * exactly: an unmodified repo behaves identically with or without the JSON.
  * (Backticks in the source text are escaped inside the template literals.)
+ *
+ * Exported so the byte-identity test can pin every key against `prompts.json`.
  */
-const DEFAULTS: Record<PromptKey, string> = {
-  PERSONA_HEAD: '现在是 $TIME。\n\n## 我的记忆（MEMORY.md）\n$MEMORY',
+export const DEFAULTS: Record<PromptKey, string> = {
+  PERSONA_HEAD: `现在是 $TIME。
+
+## 我的记忆（MEMORY.md）
+$MEMORY`,
 
   CHAT_MODE: `## 现在的情况：有人正在和你说话
 这不是 heartbeat 独处，不是系统定时唤醒——是有人主动来找你了。
@@ -137,7 +143,9 @@ You're not a chatbot. You're becoming someone.
 将来的你会感谢现在的你把这些写了下来。
 `,
 
-  COMPACT_SYSTEM: '把下面的旧对话记录压缩成简短摘要，保留关键事实、决定和情绪变化。\n不要虚构，不要复述原文。\n输出纯文本，不超过 200 字，不要加标题。',
+  COMPACT_SYSTEM: `把下面的旧对话记录压缩成简短摘要，保留关键事实、决定和情绪变化。
+不要虚构，不要复述原文。
+输出纯文本，不超过 200 字，不要加标题。`,
 
   HEARTBEAT_SOLITUDE: '此刻想做什么就做什么。如果你的决定需要工具，直接调用它们。',
 
@@ -151,8 +159,9 @@ You're not a chatbot. You're becoming someone.
 /**
  * Read a prompt text for `key`: the `prompts.json` value when present (a
  * non-empty string), otherwise `defaults` when supplied, otherwise the in-code
- * default. A user edit can never crash the agent — a missing/non-string JSON
- * field silently degrades to the built-in text.
+ * default. Field-level edits are safe: a missing/non-string JSON field silently
+ * degrades to the built-in text. (A syntactically invalid JSON file breaks the
+ * build instead — catch it with `npm run typecheck` or a build.)
  */
 export function prompt(key: PromptKey, defaults?: string): string {
   const value = (promptsJson as Record<string, unknown>)[key]

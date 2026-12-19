@@ -9,7 +9,7 @@
  */
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { prompt, replacePrompt } from '../agents/_prompts.ts'
+import { prompt, replacePrompt, DEFAULTS } from '../agents/_prompts.ts'
 import { HEARTBEAT_SYSTEM } from '../agents/heartbeat.ts'
 import { INITIAL_MEMORY_SEED } from '../agents/_memory.ts'
 import { VISION_UNSUPPORTED_NOTE, TOOL_ONLY_REPLY_NOTE } from '../agents/_llm.ts'
@@ -70,8 +70,15 @@ describe('prompt()', () => {
   })
 
   test('the in-code fallback defaults mirror prompts.json (unmodified repo is byte-identical)', () => {
+    // Every DEFAULTS entry must equal the JSON text exactly — a drift here
+    // would change agent behaviour on deploy. Pins all keys (previously only a
+    // hand-picked four were covered, leaving e.g. PERSONA_HEAD/COMPACT_SYSTEM/
+    // CHAT_MODE unpinned).
+    for (const [key, value] of Object.entries(DEFAULTS)) {
+      assert.equal(value, (promptsJson as Record<string, unknown>)[key], `DEFAULTS.${key} mirrors prompts.json`)
+    }
     // The exported constants are read through prompt(), so they must equal the
-    // JSON text exactly — a drift here would change agent behaviour on deploy.
+    // JSON text exactly too.
     assert.equal(HEARTBEAT_SYSTEM, (promptsJson as Record<string, unknown>).HEARTBEAT_SYSTEM)
     assert.equal(INITIAL_MEMORY_SEED, (promptsJson as Record<string, unknown>).MEMORY_SEED)
     assert.equal(VISION_UNSUPPORTED_NOTE, (promptsJson as Record<string, unknown>).VISION_UNSUPPORTED_NOTE)

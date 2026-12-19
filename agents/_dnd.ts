@@ -9,7 +9,7 @@
  * running the LLM.
  *
  * Sources: `user` (default when the request carries no source), `heartbeat`,
- * `timer` (cf-mcp's scheduled system messages). The decision uses ONLY the
+ * `timer` (alive-timekit-mcp's scheduled system messages). The decision uses ONLY the
  * request body's `source` field — message prefixes like `[system: timer]` stay
  * as human/AI-readable markers and are never parsed.
  *

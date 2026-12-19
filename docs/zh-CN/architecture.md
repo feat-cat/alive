@@ -12,16 +12,16 @@ EdgeOne Makers Functions（按需启动，无长驻进程）
         │
         ├─ source=user       → 对话模式（runChat / SSE 流式）
         ├─ source=heartbeat  → 心跳模式（runHeartbeat，自由发挥）
-        └─ source=timer      → cf-mcp 定时消息（与 user 同路径，仅来源不同）
+        └─ source=timer      → alive-timekit-mcp 定时消息（与 user 同路径，仅来源不同）
 ```
 
 ## 两条主线
 
-`edgeone.json` 里**已经没有 `schedules` 字段**，定时唤醒由外部（EdgeOne Makers 控制台、cf-mcp、GitHub Actions，或任何能 POST 的人）向 `/chat` 发送一条请求来触发。请求体里的 `source` 字段决定走哪条主线（`chat.ts` 的 `onRequest`）：
+`edgeone.json` 里**已经没有 `schedules` 字段**，定时唤醒由外部（EdgeOne Makers 控制台、alive-timekit-mcp、GitHub Actions，或任何能 POST 的人）向 `/chat` 发送一条请求来触发。请求体里的 `source` 字段决定走哪条主线（`chat.ts` 的 `onRequest`）：
 
 - **`source: "user"`（缺省也是它）→ 对话主线**。系统提示词 = `PERSONA_HEAD` + `CHAT_MODE`。`CHAT_MODE` 是一段"有人正在和你说话"的态度示范（见下），告诉模型这不是独处。默认 SSE 流式输出（`text/event-stream`，打字机效果）；`?stream=false` 或 `{ "stream": false }` 可退回一次性 JSON。
 - **`source: "heartbeat"` → 心跳主线**。系统提示词 = `PERSONA_HEAD` + `HEARTBEAT_SYSTEM`。这是 agent 的自主回合：先 auto-compact store，再向历史追加一条带 `[system: heartbeat]` 标记的触发消息，读状态与 MEMORY.md，然后跑一个**有界**的 LLM 工具循环（`HEARTBEAT_MAX_TURNS=16`，100s 墙钟预算 `PLAY_TURN_TIMEOUT_MS`）。AI 自由决定：纯思考/写日记（零 sandbox 成本）、调用 `workspace_*` 动项目（唯一会开 sandbox 的路径）、整理记忆，或只留下一句话休息。跑完返回 `{ ok, text, turns, toolCount, touchedSandbox, savedFiles, now }` 封装。
-- **`source: "timer"` → cf-mcp 定时消息**。与 `user` 同路径处理，只是来源参与免打扰（DND）判定。
+- **`source: "timer"` → alive-timekit-mcp 定时消息**。与 `user` 同路径处理，只是来源参与免打扰（DND）判定。
 
 heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段区分**，而是靠**触发文本内容**：`runHeartbeat` 在追加触发消息前先检查 `hasPendingUserMessage`（最近一条非结构性的 store 行是否是真实的 user 消息），若有人还没被回复，触发消息开头换成 `HEARTBEAT_REPLY_USER`（"现在就回他"），系统提示词仍然只有 `HEARTBEAT_SYSTEM`——两个模式共享同一条心跳主线。
 
@@ -29,7 +29,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 
 ## system 提示词组成
 
-所有面向 agent 的提示词文案都外置在仓库根目录 `prompts.json`，构建时通过 `import … with { type: 'json' }` 打包进代码（**不是运行时读文件系统**），clone 后直接改这一个文件就能定制说话风格。字段缺失/损坏时自动回落到 `agents/_prompts.ts` 里的内置默认文案（`prompt(key)`），用户改动永远不会让 agent 崩掉。
+所有面向 agent 的提示词文案都外置在仓库根目录 `prompts.json`，构建时通过 `import … with { type: 'json' }` 打包进代码（**不是运行时读文件系统**），clone 后直接改这一个文件就能定制说话风格。**字段级**缺失/损坏（缺失或非字符串）时自动回落到 `agents/_prompts.ts` 里的内置默认文案（`prompt(key)`）——字段级改动是安全的。若 JSON **整体语法错误**则无法兜底：构建/部署会失败（`npm run typecheck` 或构建时可发现），改完后建议本地先跑一次 `node -e "JSON.parse(require('fs').readFileSync('prompts.json','utf8'))"` 校验。
 
 | 字段 | 用途 |
 | --- | --- |
@@ -63,7 +63,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 
 1. **上下文（context.store 消息历史）**。heartbeat 与 chat 共用**同一固定会话** `SELF_ID=eo-self`——私下的思考与和用户的对话在**同一份历史**里，是一体的。每次请求都以**标准 messages 数组**喂给模型：`loadMessages` 按需读取 store（`STORE_READ_LIMIT=100` 条上限，平台 `getMessages` 的 limit 范围是 [1,100]，传更大值会抛 `MemoryValidationError`），把每条消息还原成独立的 `{ role, content }` 条目，直接作为 API `messages` 传入，不再拼接 clamp 文本块。工具调用通过 `recordToolCalls` 以 assistant `kind:'tool'` 记录落进历史，之后的回合像普通轮次一样重放。消息会无限增长，因此每次 heartbeat 决策前先跑 **auto-compact**（`maybeCompact`）：**token 触发**——用 `estimateMessageTokens`（`content.length / 4` 粗略估算）累计 store 全部消息的 token 占用，达到 `resolveContextWindow`（解析 `AI_GATEWAY_MODEL` 的 `[1m]` 窗口标记，默认 `DEFAULT_CONTEXT_WINDOW=256_000`）的 `COMPACT_TOKEN_TRIGGER=0.7` 时，把**最旧的 5%**（`COMPACT_TOKEN_OLD_RATIO=0.05`）token 折叠成一条 `summary` 消息（一次 LLM 调用 `maxTurns:1`、`maxTokens:400`、`temperature:0.4`），**先写摘要再删旧消息**（摘要在前，最坏情况是上下文重复而非丢数据），LLM 不可用时降级跳过，绝不阻塞 heartbeat。
 
-   **消息身份标记。** 系统自动产生的历史会被明确标记，避免模型误认作真实对话（`withSystemIdentity`）：heartbeat 唤醒触发加载为 `[system: heartbeat]`（角色仍是 `user`，kind=`heartbeat`），compact 摘要为 `[system: compact]`（角色仍是 `assistant`，kind=`summary`）；cf-mcp 定时消息以 `[system: timer]` 开头、原样入库。DND 屏蔽的行（kind=`dnd-blocked`）**不带前缀**、原样返回，让模型在下一次用户回合读起来像普通来信。普通 user/assistant/tool 消息原样通过；内容已以 `[system: ` 开头的行绝不重复加前缀。`SYSTEM_HISTORY_GUIDANCE` 的说明现在嵌入在 `CHAT_MODE` 和 `HEARTBEAT_SYSTEM` 的结尾——"带 `[system: …]` 前缀的内容不是用户说的"。
+   **消息身份标记。** 系统自动产生的历史会被明确标记，避免模型误认作真实对话（`withSystemIdentity`）：heartbeat 唤醒触发加载为 `[system: heartbeat]`（角色仍是 `user`，kind=`heartbeat`），compact 摘要为 `[system: compact]`（角色仍是 `assistant`，kind=`summary`）；alive-timekit-mcp 定时消息以 `[system: timer]` 开头、原样入库。DND 屏蔽的行（kind=`dnd-blocked`）**不带前缀**、原样返回，让模型在下一次用户回合读起来像普通来信。普通 user/assistant/tool 消息原样通过；内容已以 `[system: ` 开头的行绝不重复加前缀。`SYSTEM_HISTORY_GUIDANCE` 的说明现在嵌入在 `CHAT_MODE` 和 `HEARTBEAT_SYSTEM` 的结尾——"带 `[system: …]` 前缀的内容不是用户说的"。
 
 2. **日记（Blob `memory/daily/YYYY-MM-DD.md`）**。AI 自由写，想写什么写什么。`diary_append` 工具自动追加**今天**的文件、带时间戳（`\n- [ISO] 内容`）、**绝不覆盖**旧条目，可选 `day=YYYY-MM-DD` 指定其他日期；底层 `appendDailyLog` 在进程内对同一天追加做串行化。**日记不自动注入上下文**：AI 需要回顾时主动调 `diary_read`（读某天 / 省略参数列最近 7 天文件）和 `diary_search`（最近 N 天大小写不敏感关键词检索，默认 14 天，clamp 1-90）。成本只在真正需要时发生。
 
@@ -91,7 +91,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 
 `_mcp.ts` 实现 MCP（Model Context Protocol）Streamable HTTP 客户端（协议版本 2025-03-26），让 agent 能触达**任意公共 HTTP MCP 服务器**并把它的工具注入工具表——工具面"无限可扩展"。
 
-- **配置**：`ALIVE_MCP_SERVERS`（逗号分隔的服务器 root URL）。支持自定义工具名前缀 `name:https://…`（前缀限字母数字 `_` `-`，会小写化；默认用 URL 主机名）和 URL 后的 `#token`（每次请求发送 `Authorization: Bearer <token>`，用于 cf-mcp 这类需要鉴权的服务器）。**只接受 https**（SSRF 防护：明文 http 直接跳过）；连不上的服务器被跳过并记录日志，**绝不阻塞**内置的 24 个工具（best-effort）。
+- **配置**：`ALIVE_MCP_SERVERS`（逗号分隔的服务器 root URL）。支持自定义工具名前缀 `name:https://…`（前缀限字母数字 `_` `-`，会小写化；默认用 URL 主机名）和 URL 后的 `#token`（每次请求发送 `Authorization: Bearer <token>`，用于 alive-timekit-mcp 这类需要鉴权的服务器）。**只接受 https**（SSRF 防护：明文 http 直接跳过）；连不上的服务器被跳过并记录日志，**绝不阻塞**内置的 24 个工具（best-effort）。
 - **接入流程**：`initialize`（捕获 `Mcp-Session-Id`）→ `notifications/initialized`（fire-and-forget，失败忽略）→ `tools/list`。每次请求 15s 超时（`MCP_DEFAULT_TIMEOUT_MS`）。客户端按实例缓存（`mcpClientCache`），同一实例内不重复握手；并发发现同一 URL 时去重（`mcpInFlight`）。
 - **工具注入**：每台服务器的每个工具命名为 `<name>_<tool>`（如 `sched_timer_create`），**不可能遮蔽内置工具**；即使某服务器恰好也叫 `web_search`，它也只变成 `<server>_web_search`。`tools/call` 失败以 `{ content, isError: true }` 返回，从不抛出。工具结果截断到 `MCP_TOOL_RESULT_MAX=4000` 字符。
 

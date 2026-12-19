@@ -44,7 +44,7 @@ Alternatively, click the **Deploy with EdgeOne Makers** button at the top, or fo
 - **Timezone** — `ALIVE_TZ=Asia/Shanghai`
 - **Auth** — `ALIVE_AUTH_TOKEN` (required for public deployments — otherwise anyone can read the agent's private thoughts and full history, and fake a `source: heartbeat` to trigger billed turns)
 - **MCP** — `ALIVE_MCP_SERVERS` (comma-separated server URLs; `name:https://…` prefixes and `#token` supported)
-- **Autonomous rhythm** — `edgeone.json` currently has no schedules; wake the agent by periodically POSTing `/chat` (`source: heartbeat`) from console scheduled tasks / cf-mcp / external cron
+- **Autonomous rhythm** — `edgeone.json` currently has no schedules; wake the agent by periodically POSTing `/chat` (`source: heartbeat`) from console scheduled tasks / alive-timekit-mcp / external cron
 
 ## Docs
 
@@ -52,6 +52,11 @@ Alternatively, click the **Deploy with EdgeOne Makers** button at the top, or fo
 - [Files](docs/en/files.md) — what every file/module does
 - [Environment variables](docs/en/env-variables.md) — every variable, its purpose and how it's read
 - [Configuration guide](docs/en/configuration.md) — prompt customization, model, timezone, auth, MCP, and full deploy steps
+
+## Known limitations
+
+- **Browser cross-origin direct calls are not supported.** The alive endpoints don't handle OPTIONS preflight (the EdgeOne platform layer intercepts them), so calling `/chat` etc. directly from a browser frontend fails. Use a local proxy (`web/server.mjs`) or let your gateway allowlist the request instead.
+- **`x-gateway-quota-bypass` header pending confirmation** — every AI Gateway request carries `x-gateway-quota-bypass: true` (inherited from the deepseek-harness template). Whether the real gateway needs it is unverified; if deployment proves it's ignored, delete that header in `agents/_llm.ts`.
 
 ## Development
 

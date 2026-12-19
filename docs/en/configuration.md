@@ -25,7 +25,7 @@ All agent-facing prompt copy lives in the repo-root `prompts.json`. It's bundled
 | `$MEMORY` | The MEMORY.md content (clamped to 6K) |
 | `$LAST_ACTIVITY` | How long since the last activity ("X 分钟前 / X 小时前 / 从未" — "X minutes ago / X hours ago / never"; used only in the heartbeat trigger message) |
 
-**Fallback defaults**: `DEFAULTS` in `_prompts.ts` is strictly identical to the current `prompts.json` values; if a `prompts.json` field is missing or not a string, `prompt(key)` falls back to the built-in default — a user edit can never crash.
+**Fallback defaults**: `DEFAULTS` in `_prompts.ts` is strictly identical to the current `prompts.json` values; missing/corrupt **fields** (absent or non-string) degrade to the built-in default via `prompt(key)` — field-level edits are safe. A **syntactically invalid JSON file is not recoverable**: it breaks the build/deploy (catchable via `npm run typecheck` or a build). After editing, validate once with `node -e "JSON.parse(require('fs').readFileSync('prompts.json','utf8'))"`.
 
 **How to edit**: directly edit the corresponding field's string in `prompts.json`. `\n` in JSON is a newline; keep Chinese copy in the same demonstration-style/short-sentence style as the existing content. Verify before changing: `npm run typecheck && npm test`.
 
@@ -135,7 +135,7 @@ curl -X POST https://<your-deployed-domain>/stop -H 'makers-conversation-id: eo-
 The current `edgeone.json` **has no `schedules` field**. Ways to let the agent wake itself:
 
 1. Configure a scheduled task in the **EdgeOne Makers console** that periodically POSTs the heartbeat request above;
-2. Use **cf-mcp** (a scheduling server pointed to by `ALIVE_MCP_SERVERS`) to send `source: timer` / `source: heartbeat` messages;
+2. Use **alive-timekit-mcp** (a scheduling server pointed to by `ALIVE_MCP_SERVERS`) to send `source: timer` / `source: heartbeat` messages;
 3. Use an external cron (e.g. GitHub Actions) to curl on a schedule.
 
 > The free tier's schedules have a minimum interval of 1 day; higher frequency requires the paid plan or an external cron. To keep it "fully idle", don't wake the agent at all — configure no schedule, and it only wakes when you actively POST `/chat`.

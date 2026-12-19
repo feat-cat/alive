@@ -584,7 +584,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
   // MCP tools: merged from the per-instance cache (warmed by `buildToolsAsync`
   // or a prior request). Each tool is namespaced `<server>_<name>` so it can
   // never shadow a handwritten tool. Never throws — a failed discovery simply
-  // leaves the 20 handwritten tools standing.
+  // leaves the 24 handwritten tools standing.
   const usedNames = new Set(entries.map((entry) => entry.name))
   for (const def of buildMcpTools(cachedMcpClients())) {
     if (usedNames.has(def.name)) continue
@@ -620,7 +620,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
 
 /**
  * Async registry builder for production callers. Warms the MCP client cache
- * (best-effort — a failed discovery never throws, it just yields the 20
+ * (best-effort — a failed discovery never throws, it just yields the 24
  * handwritten tools) and then delegates to the synchronous `buildTools`, which
  * merges the cached MCP tools. Kept separate from `buildTools` so existing
  * synchronous callers (and the test suite) are untouched.

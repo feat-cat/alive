@@ -328,7 +328,7 @@ function imageUserToText(parts: LlmContentPart[]): string {
 /**
  * Prefix a system-originated store row with an identity marker. A heartbeat
  * wake trigger keeps role 'user' and a compact summary keeps role 'assistant',
- * but both carry a `[system: …]` prefix (matching the inbound cf-mcp wire
+ * but both carry a `[system: …]` prefix (matching the inbound alive-timekit-mcp wire
  * format) so the model distinguishes auto-generated history from real
  * conversation. DND-blocked rows (M-3) keep role 'user' and are returned
  * VERBATIM — no identity prefix — so on the next user turn the model reads

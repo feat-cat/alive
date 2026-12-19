@@ -44,7 +44,7 @@ curl https://<你的部署域名>/history?days=30 -H 'makers-conversation-id: eo
 - **时区**：`ALIVE_TZ=Asia/Shanghai`
 - **鉴权**：`ALIVE_AUTH_TOKEN`（公开部署必设，否则任何人可读 agent 的私密思考与全部历史、并伪造 `source: heartbeat` 触发付费回合）
 - **MCP**：`ALIVE_MCP_SERVERS`（逗号分隔的服务器 URL，支持 `name:https://…` 前缀与 `#token`）
-- **自主节奏**：`edgeone.json` 当前没有 schedules，用控制台定时任务 / cf-mcp / 外部 cron 周期 POST `/chat`（`source: heartbeat`）来唤醒 agent
+- **自主节奏**：`edgeone.json` 当前没有 schedules，用控制台定时任务 / alive-timekit-mcp / 外部 cron 周期 POST `/chat`（`source: heartbeat`）来唤醒 agent
 
 ## 文档
 
@@ -52,6 +52,11 @@ curl https://<你的部署域名>/history?days=30 -H 'makers-conversation-id: eo
 - [文件详解](docs/zh-CN/files.md)——每个文件/模块的作用
 - [环境变量详解](docs/zh-CN/env-variables.md)——每个变量的作用、必填与否、示例与安全要点
 - [配置指南](docs/zh-CN/configuration.md)——提示词定制、模型配置、时区/鉴权/MCP、部署步骤
+
+## 已知限制
+
+- **不支持浏览器跨域直连**：EdgeOne 平台层拦截 OPTIONS 预检，`/chat` 等端点未处理，浏览器前端直连会失败。要用浏览器前端请经本地代理（`web/server.mjs`）或让网关层放行。
+- **`x-gateway-quota-bypass` 头待确认**——每次 AI Gateway 请求都带 `x-gateway-quota-bypass: true`（继承自 deepseek-harness 模板）。真实网关是否需要它未验证；部署确认它被忽略后，删除 `agents/_llm.ts` 里这一行。
 
 ## 开发
 

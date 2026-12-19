@@ -1070,7 +1070,7 @@ export async function onRequest(context: any): Promise<Response> {
     const conversationId = resolveConversationId(ctx, SELF_ID)
     // DND gate (plan B — ONLY the body `source` field decides): a blocked
     // source (user/heartbeat/timer) is persisted into context but NOT answered
-    // now — no LLM call, no stream. cf-mcp only checks res.ok, so a 200 JSON
+    // now — no LLM call, no stream. alive-timekit-mcp only checks res.ok, so a 200 JSON
     // acknowledgement is the correct swallow-and-confirm shape.
     //
     // The body `source` is trusted directly — the S-1 source-token layer was

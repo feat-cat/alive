@@ -6,7 +6,7 @@
  * /stop and /history require `Authorization: Bearer <token>` and return 401
  * on a missing / wrong / case-mismatched header. The heartbeat source rides
  * the unified /chat endpoint (there is no standalone /heartbeat anymore), so
- * it follows the same /chat auth — cf-mcp's dispatch sends the Bearer token.
+ * it follows the same /chat auth — alive-timekit-mcp's dispatch sends the Bearer token.
  */
 import { afterEach, describe, mock, test } from 'node:test'
 import assert from 'node:assert/strict'

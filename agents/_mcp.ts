@@ -10,7 +10,7 @@
  * `runCode`/`commands`, or `process.env`. All config comes from
  * `context.env.ALIVE_MCP_SERVERS` (or an injected test seam). Failures are
  * best-effort: an unreachable / misconfigured server is skipped and never
- * blocks the agent's 20 handwritten tools.
+ * blocks the agent's 24 handwritten tools.
  *
  * Wire shape (Streamable HTTP, 2025-03-26):
  *   POST {url}  Content-Type: application/json   body = JSON-RPC 2.0
@@ -41,7 +41,7 @@ export interface McpServerConfig {
   /**
    * Optional bearer token (the value after `#` in ALIVE_MCP_SERVERS, e.g.
    * `https://a.test/mcp#secret`). When set it is sent as
-   * `Authorization: Bearer <token>` on every request — cf-mcp's MCP_AUTH_TOKEN
+   * `Authorization: Bearer <token>` on every request — alive-timekit-mcp's MCP_AUTH_TOKEN
    * (S-2) and any other MCP server that expects a bearer token.
    */
   token?: string
@@ -108,7 +108,7 @@ export function mcpErrorSummary(error: unknown): string {
  * malformed prefix falls back to the legacy format and is skipped if invalid.
  *
  * Each segment may carry an optional bearer token after `#`
- * (`https://host/path#token`), used for cf-mcp's MCP_AUTH_TOKEN (S-2). The
+ * (`https://host/path#token`), used for alive-timekit-mcp's MCP_AUTH_TOKEN (S-2). The
  * token is stripped from the URL before connecting and stored in `token`. A
  * fragment is otherwise ignored by HTTP, so this keeps existing plain-URL
  * configs fully backward compatible.

@@ -37,7 +37,7 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 
 - **默认工具名前缀** = URL 主机名：`https://<mcp-server>` 的工具 `timer_create` 注入为 `<mcp-server>_timer_create`。
 - **自定义短前缀**：在 URL 前写 `name:https://…`，只允许字母/数字/`_`/`-`（会小写化）。`sched:https://<mcp-server>` → `sched_timer_create`。
-- **`#token`**：URL 后追加 `#token`，每次请求发送 `Authorization: Bearer <token>`（cf-mcp 等需要鉴权的服务器）。
+- **`#token`**：URL 后追加 `#token`，每次请求发送 `Authorization: Bearer <token>`（alive-timekit-mcp 等需要鉴权的服务器）。
 - **只接受 https**（明文 http 被跳过，SSRF 防护）；无效/连不上的服务器被跳过，**绝不阻塞**内置的 24 个工具。
 - 示例：
   ```

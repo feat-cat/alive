@@ -37,7 +37,7 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 
 - **Default tool-name prefix** = the URL hostname: the `timer_create` tool of `https://<mcp-server>` is injected as `<mcp-server>_timer_create`.
 - **Custom short prefix**: write `name:https://…` before the URL, only letters/digits/`_`/`-` allowed (lowercased). `sched:https://<mcp-server>` → `sched_timer_create`.
-- **`#token`**: append `#token` after the URL to send `Authorization: Bearer <token>` on every request (for authenticated servers like cf-mcp).
+- **`#token`**: append `#token` after the URL to send `Authorization: Bearer <token>` on every request (for authenticated servers like alive-timekit-mcp).
 - **https only** (plain http is skipped, SSRF protection); invalid/unreachable servers are skipped and **never block** the 24 built-in tools.
 - Example:
   ```
