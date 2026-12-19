@@ -41,7 +41,7 @@ describe('prompt()', () => {
     try {
       delete raw.HEARTBEAT_SOLITUDE
       // A missing key must not crash — it degrades to the built-in default.
-      assert.equal(prompt('HEARTBEAT_SOLITUDE'), '此刻想做什么就做什么。如果你的决定需要工具，直接调用它们。')
+      assert.equal(prompt('HEARTBEAT_SOLITUDE'), '此刻想做什么就做什么。你可以探索你的环境、了解一下世界、或者布置一个任务锻炼自己。如果你的决定需要工具，直接调用它们。')
     } finally {
       raw.HEARTBEAT_SOLITUDE = saved
     }
@@ -63,7 +63,7 @@ describe('prompt()', () => {
     const saved = raw.TOOL_ONLY_REPLY_NOTE
     try {
       raw.TOOL_ONLY_REPLY_NOTE = 42
-      assert.equal(prompt('TOOL_ONLY_REPLY_NOTE'), '（这一轮以工具调用结束，没有生成正文）')
+      assert.equal(prompt('TOOL_ONLY_REPLY_NOTE'), '[这一次对话只有工具调用，没有留下什么……]')
     } finally {
       raw.TOOL_ONLY_REPLY_NOTE = saved
     }

@@ -642,20 +642,22 @@ describe('ensureMemorySeed / INITIAL_MEMORY_SEED', () => {
     assert.match(INITIAL_MEMORY_SEED, /## 我是谁/)
     assert.match(INITIAL_MEMORY_SEED, /## 我认识的人/)
     assert.match(INITIAL_MEMORY_SEED, /## 我学会的事/)
-    assert.match(INITIAL_MEMORY_SEED, /沙箱很贵/)
+    assert.match(INITIAL_MEMORY_SEED, /沙箱有成本/)
     assert.match(INITIAL_MEMORY_SEED, /日记是自己的私处/)
-    // "我学会的事" carries the same demonstration-style speaking lesson
+    // "我说话的方式" carries the same demonstration-style speaking lesson
     // (short sentences, feelings, no self-explaining/pleasing) as DECISION_SYSTEM.
-    assert.match(INITIAL_MEMORY_SEED, /说话要像个人/)
-    assert.match(INITIAL_MEMORY_SEED, /短句，有感受，不解释自己，不客套/)
-    assert.match(INITIAL_MEMORY_SEED, /我当前情绪状态为低落/)
+    assert.match(INITIAL_MEMORY_SEED, /我说话的方式/)
+    assert.match(INITIAL_MEMORY_SEED, /有观点/)
+    assert.match(INITIAL_MEMORY_SEED, /别客套/)
+    assert.match(INITIAL_MEMORY_SEED, /有感受，不要总结/)
+    assert.match(INITIAL_MEMORY_SEED, /今日天气状况为降水/)
     // …plus the emoji hint: a little emoji is human, a wall of them is not.
     assert.match(INITIAL_MEMORY_SEED, /说话时可以带一点 emoji/)
     assert.match(INITIAL_MEMORY_SEED, /一个恰到好处的 🥲 或 ☕ 比十个👍 更像活人/)
     // The newborn learns attitude-driven curiosity (OpenClaw-style, but
     // rejecting the generic "你在忙什么" question) and that knowing a person is
     // done by asking, not guessing.
-    assert.match(INITIAL_MEMORY_SEED, /对人有态度，不只是好奇/)
+    assert.match(INITIAL_MEMORY_SEED, /有观点/)
     assert.match(INITIAL_MEMORY_SEED, /万能问题/)
     assert.match(INITIAL_MEMORY_SEED, /认识一个人的方式是提问，不是猜/)
     // The OpenClaw BOOTSTRAP-style birth sequence lives in the seed: request
