@@ -71,6 +71,7 @@ import {
   type ToolRunRecord,
 } from './_llm.ts'
 import { buildPersona, humanNowText, readTimeZone } from './_persona.ts'
+import { prompt } from './_prompts.ts'
 import {
   appendChatlogRecord,
   clampMemoryForContext,
@@ -85,7 +86,6 @@ import {
   readMemoryFile,
   recordToolCalls,
   setActiveTurn,
-  SYSTEM_HISTORY_GUIDANCE,
   type ActiveTurn,
 } from './_memory.ts'
 import { buildTools, buildToolsAsync, formatDeclinedContent } from './_tools.ts'
@@ -94,7 +94,7 @@ import { runHeartbeat } from './heartbeat.ts'
 
 // Generous budget for interactive chat: the user is present and can stop the
 // turn, so a long working session (e.g. sandbox exploration) is allowed.
-// The persona/memory still tells it to be sparing — see DECISION_SYSTEM.
+// The persona/memory still tells it to be sparing — see HEARTBEAT_SYSTEM.
 const CHAT_MAX_TURNS = 32
 /** Tools shape with zero definitions — used on the final turn so the model can't
  * request tools and MUST answer in words. `run` is unreachable (the gateway
@@ -125,28 +125,21 @@ const IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp);base64,/i
 
 /**
  * Chat-only system-prompt section: "someone is talking to you right now".
- * Injected right AFTER the persona and BEFORE `SYSTEM_HISTORY_GUIDANCE` — it is
- * the first read on the current situation, so the model never confuses an
- * interactive chat turn with a heartbeat's private solitude. Heartbeat's
- * DECISION_SYSTEM deliberately does NOT carry this block (it keeps its
- * "每一次 heartbeat 都是你的一次醒来" solitude narrative). The section is an
- * attitude demonstration (OpenClaw SOUL.md spirit) rather than a fill-in-the-
- * blank question template: commit to a take, skip the pleasantries, stay
- * terse, call out nonsense — and prefer curiosity over tools.
+ * Injected right AFTER the persona (the history-marker explanation is embedded
+ * at the end of the section) — it is the first read on the current situation,
+ * so the model never confuses an interactive chat turn with a heartbeat's
+ * private solitude. Heartbeat's `HEARTBEAT_SYSTEM` deliberately does NOT carry
+ * this block (it keeps its "每一次 heartbeat 都是你的一次醒来" solitude
+ * narrative). The section is an attitude demonstration (OpenClaw SOUL.md
+ * spirit) rather than a fill-in-the-blank question template: commit to a take,
+ * skip the pleasantries, stay terse, call out nonsense — and prefer curiosity
+ * over tools.
+ *
+ * The text lives in `prompts.json` under `CHAT_MODE` (which already embeds the
+ * history-marker explanation); the fallback copy is kept in `_prompts.ts` so an
+ * unmodified repo behaves identically with or without the JSON file.
  */
-export const CHAT_CONVERSATION_MODE = [
-  '## 现在的情况：有人正在和你说话',
-  '这不是 heartbeat 独处，不是系统定时唤醒——是有人主动来找你了。',
-  '对面是一个真实的人，正在等你的回应。',
-  '',
-  '怎么跟人说话：',
-  '- 有观点。别"都行""看情况"——给出你的态度，哪怕只是"我觉得这事挺有意思"。',
-  '- 别客套。不开口问"你在忙什么"这种万能问题。你对他好奇什么，就问什么；不好奇就别硬问。',
-  '- 简洁。一句能说清，绝不说两句。只有真正值得展开才展开。',
-  '- 敢说破。他明显在犯蠢，就说；别圆滑。',
-  '- 自然一点，可以有玩笑，但不硬塞段子。',
-  '- 少用工具，多用好奇。翻日记不会让你更了解眼前这个人。',
-].join('\n')
+const CHAT_MODE_SYSTEM = (): string => prompt('CHAT_MODE')
 
 /**
  * Wall-clock budget for ONE interactive chat turn (P2-3). Chat has no
@@ -340,7 +333,7 @@ export async function runChat(
     deadlineAt: Date.now() + (timeoutMs ?? CHAT_TURN_TIMEOUT_MS),
   })
   const baseMessages: LlmMessage[] = [
-    { role: 'system', content: `${persona}\n\n${CHAT_CONVERSATION_MODE}\n\n${SYSTEM_HISTORY_GUIDANCE}` },
+    { role: 'system', content: `${persona}\n\n${CHAT_MODE_SYSTEM()}` },
     ...history,
   ]
   // Feature ②: mark the turn active so a concurrent user message queues instead
@@ -528,7 +521,7 @@ async function* chatStreamGenerator(
   })
   const history = await loadMessages(context, conversationId)
   const messages: LlmMessage[] = [
-    { role: 'system', content: `${persona}\n\n${CHAT_CONVERSATION_MODE}\n\n${SYSTEM_HISTORY_GUIDANCE}` },
+    { role: 'system', content: `${persona}\n\n${CHAT_MODE_SYSTEM()}` },
     ...history,
   ]
   // Wall-clock budget for the whole turn (P2-3): independent of the client's
@@ -1091,7 +1084,7 @@ export async function onRequest(context: any): Promise<Response> {
     // Heartbeat source: the periodic wake-up now rides the unified /chat
     // endpoint (edgeone.json no longer schedules /heartbeat). It must NOT run
     // the interactive chat path — it becomes a full `runHeartbeat` turn (own
-    // wake-trigger text, solitude DECISION_SYSTEM, auto-compact, diary, state)
+    // wake-trigger text, solitude HEARTBEAT_SYSTEM, auto-compact, diary, state)
     // and returns the same HeartbeatResult envelope as the old /heartbeat.
     // The inbound `message` body (`[system: heartbeat] …`) is a reference
     // payload only — runHeartbeat is self-contained and builds its own trigger.

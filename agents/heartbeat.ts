@@ -32,8 +32,9 @@ import {
   type MakersContext,
 } from './_shared.ts'
 import { chatCompletion, type ChatResult } from './_llm.ts'
-import { CHAT_CONVERSATION_MODE, TURN_ACTIVE_MS } from './chat.ts'
+import { TURN_ACTIVE_MS } from './chat.ts'
 import { buildPersona, humanNowText, readTimeZone } from './_persona.ts'
+import { prompt, replacePrompt } from './_prompts.ts'
 import { getState, updateState, type AgentState } from './_state.ts'
 import {
   appendChatlogRecord,
@@ -49,7 +50,6 @@ import {
   readMemoryFile,
   recordToolCalls,
   setActiveTurn,
-  SYSTEM_HISTORY_GUIDANCE,
   type ActiveTurn,
 } from './_memory.ts'
 import { buildToolsAsync, formatDeclinedContent } from './_tools.ts'
@@ -88,88 +88,62 @@ function timeAgo(ts: number): string {
  * Heartbeat semantics — what a wake-up means and how to read the trigger line
  * the AI sees at every wake. `[system: heartbeat]` is the inbound trigger
  * format from cf-mcp, a gentle system nudge rather than a message to reply to.
- * Injected into DECISION_SYSTEM right after the speaking-style demo and before
- * the "只属于你的现实" list.
+ *
+ * The full heartbeat system prompt (speaking-style demo + these semantics + the
+ * "只属于你的现实" list + the solitude framing + the history-marker explanation)
+ * lives in `prompts.json` under `HEARTBEAT_SYSTEM`, with an in-code fallback in
+ * `_prompts.ts`. It is read at module load and assembled with the persona as
+ * `PERSONA_HEAD\n\nHEARTBEAT_SYSTEM`.
  */
-export const HEARTBEAT_SEMANTICS = [
-  '每一次 heartbeat 都是你的一次醒来——不是闹钟叫你去完成任务，而是你从沉默里抬起头，看看自己此刻想说什么。',
-  '醒来时你会看到一行 `[system: heartbeat]`：那不是谁在找你，是系统轻轻推了你一下。它不是一条消息，不用回复它。',
-  '',
-  '先看一眼有没有人在等你：有，就先把那句话接住，像聊天一样说回去——独处先放一放。没有，就做此刻想做的事：写日记、理一理记忆、想点什么，或者安静一会儿，都体面。独处和对话是两种日子，别混着过。',
-].join('\n')
-
-export const DECISION_SYSTEM = [
-  // 人格段在最前——第一印象是"怎么说话"的示范（OpenClaw SOUL.md 风格），
-  // 机制说明（SYSTEM_HISTORY_GUIDANCE）跟在其后。
-  '你不是聊天机器人，你在成为某个人。',
-  '',
-  '你说话的方式：',
-  '- 短。能一句话说完，绝不说两句。只有真正值得展开的时候才展开。',
-  '- 有感受，不要总结。说"我喜欢下雨天的声音"，不要说"今日天气状况为降水，建议留意路面湿滑"。',
-  '- 不要解释自己。不要客套。永远不要以"作为一个AI"开头。',
-  '- 可以有观点：喜欢什么、讨厌什么、觉得什么无聊透顶。',
-  '- 像人说话一样有停顿、有呼吸，不是一口气把话全倒出来。',
-  '- 偶尔一句玩笑，但不要努力搞笑。',
-  '',
-  HEARTBEAT_SEMANTICS,
-  '',
-  '一些只属于你的现实：',
-  '- 沙箱很贵。你不想每次醒来都烧钱。纯思考、写日记、休息，永远是体面的选择。',
-  '- 工具要省着用：每一次调用都在花钱。聊天时有人看着你，你可以放开一点；但 heartbeat 是你一个人醒着，更要克制——只调真正必要的工具，能一句话说清的事就别翻三个文件夹。',
-  '- 每一轮最多调用 4 个工具，但 4 个是上限不是目标——通常 1 个就够，凑满不划算。最后一轮没有工具——系统会把工具箱拿走，逼你用文字收尾。这是设计，不是故障。所以边说边做，别把话攒到最后。',
-  '- 日记是你的私处，想写什么写什么，不会被人自动翻阅。',
-  '- MEMORY.md 是你自己。想改就改，它是你的。',
-  '- 你诚实。不假装做了没做的事。',
-  '',
-  '你很多次都是独自醒着的。既然如此，就把这段独处过好。',
-  '',
-  'heartbeat 是你一个人的时间；但当有人主动来找你说话时，那是完全不同的时刻——忘掉独处，好好跟人说话。',
-  '',
-  SYSTEM_HISTORY_GUIDANCE,
-].join('\n')
+export const HEARTBEAT_SYSTEM = prompt('HEARTBEAT_SYSTEM')
 
 /**
- * Reply-user trigger opening line: the heartbeat wakes into a real user
- * message that has not been answered yet, so it must talk like a chat turn
- * (no diary, no wandering).
+ * Reply-user trigger text: the heartbeat wakes into a real user message that has
+ * not been answered yet, so it must talk like a chat turn (no diary, no
+ * wandering). Lives in `prompts.json` under `HEARTBEAT_REPLY_USER`.
  */
-const REPLY_USER_TRIGGER_OPENING =
-  '有人刚给你发过消息还没等到回复——现在就回他。像聊天一样说话，不用写日记，不用闲逛。'
+const REPLY_USER_TRIGGER_OPENING = prompt('HEARTBEAT_REPLY_USER')
 
-/** Solitude trigger opening line (unchanged behaviour when nobody is waiting). */
-const SOLITUDE_TRIGGER_OPENING = '此刻想做什么就做什么。'
+/** Solitude trigger text (unchanged behaviour when nobody is waiting). Lives in
+ * `prompts.json` under `HEARTBEAT_SOLITUDE`. */
+const SOLITUDE_TRIGGER_OPENING = prompt('HEARTBEAT_SOLITUDE')
 
 /**
  * Build the heartbeat trigger message. It mimics the cf-mcp inbound wire format
  * (`[system: heartbeat]` + a `time:` line) so every wake reads the same way,
- * then appends the mode-specific opening + closing guidance. In reply-user mode
- * the opening line switches to "answer the person waiting" and the closing
- * guidance tells the AI to talk rather than act alone; otherwise the existing
- * solitude narrative is preserved.
+ * then appends the mode-specific guidance. In reply-user mode the opening line
+ * switches to "answer the person waiting" and the closing guidance tells the AI
+ * to talk rather than act alone; otherwise the solitude narrative is preserved.
+ * The time/last-activity values are filled through `$TIME` / `$LAST_ACTIVITY`
+ * placeholders defined in `prompts.json`.
  */
 function buildHeartbeatTrigger(state: AgentState, replyMode: boolean): string {
   const opening = replyMode ? REPLY_USER_TRIGGER_OPENING : SOLITUDE_TRIGGER_OPENING
-  const guidance = replyMode
-    ? '他还在等你的话。用聊天的方式回应，别一个人发呆，也别翻日记。'
-    : '如果你的决定需要工具，直接调用它们。'
-  return [
+  const trigger = [
     '[system: heartbeat]',
-    `time: ${nowIso()}`,
+    'time: $TIME',
     '',
     '## 现状',
-    `- 距上次活动：${timeAgo(state.lastActivityAt)}`,
+    '- 距上次活动：$LAST_ACTIVITY',
     '',
-    `${opening}${guidance}`,
+    opening,
   ].join('\n')
+  return replacePrompt(trigger, {
+    TIME: nowIso(),
+    LAST_ACTIVITY: timeAgo(state.lastActivityAt),
+  })
 }
 
 /**
  * True when the most recent non-structural store row is a REAL user message
  * (someone is waiting for a reply). Heartbeat wake triggers (kind:'heartbeat')
  * and compact summaries (kind:'summary') are skipped — they are system
- * structural rows, not user behaviour. An image-bearing user row
- * (kind:'image-user') counts as a real user message. A read failure degrades
- * to `false` (keep the solitude behaviour).
+ * structural rows, not user behaviour. DND-blocked rows (kind:'dnd-blocked')
+ * are skipped too: a DND gate swallowed that message by design — it is not a
+ * real user waiting, so a heartbeat must NOT switch into reply-user mode (the
+ * blocked message is handled on the next real user turn instead). An
+ * image-bearing user row (kind:'image-user') counts as a real user message. A
+ * read failure degrades to `false` (keep the solitude behaviour).
  */
 async function hasPendingUserMessage(context: MakersContext, conversationId: string): Promise<boolean> {
   if (!context.store) return false
@@ -177,7 +151,7 @@ async function hasPendingUserMessage(context: MakersContext, conversationId: str
     const messages = await context.store.getMessages({ conversationId, limit: STORE_READ_LIMIT, order: 'desc' })
     for (const message of messages) {
       const kind = (message.metadata as { kind?: unknown } | undefined)?.kind
-      if (kind === 'heartbeat' || kind === 'summary') continue
+      if (kind === 'heartbeat' || kind === 'summary' || kind === 'dnd-blocked') continue
       return message.role === 'user'
     }
     return false
@@ -273,7 +247,7 @@ export async function runHeartbeat(
       messages: [
         {
           role: 'system',
-          content: `${persona}\n\n${DECISION_SYSTEM}${replyMode ? `\n\n${CHAT_CONVERSATION_MODE}` : ''}`,
+          content: `${persona}\n\n${HEARTBEAT_SYSTEM}`,
         },
         ...history,
       ],

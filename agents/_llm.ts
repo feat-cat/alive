@@ -18,6 +18,7 @@ import {
   TOOL_RESULT_CONTEXT_BUDGET,
   type MakersContext,
 } from './_shared.ts'
+import { prompt } from './_prompts.ts'
 
 export interface LlmToolCall {
   id: string
@@ -146,8 +147,7 @@ export function normalizeOutboundMessage(message: LlmMessage): ProviderMessage {
  * System-note appended when the gateway rejects image input so the model knows
  * the user tried to send a picture and must reply in text.
  */
-export const VISION_UNSUPPORTED_NOTE =
-  '注意：用户刚刚发了一张图片，但当前模型不支持视觉输入。请用文本回应——你可以告诉用户无法看图，或请用户描述图片内容。'
+export const VISION_UNSUPPORTED_NOTE = prompt('VISION_UNSUPPORTED_NOTE')
 
 /**
  * Gateway 400s that mean "this model cannot see" — matched on vision-specific
@@ -332,7 +332,7 @@ export interface ChatResult {
 }
 
 /** Neutral reply for a tool-only turn whose context budget forces an early close (same wording as the streaming chat path). */
-export const TOOL_ONLY_REPLY_NOTE = '（这一轮以工具调用结束，没有生成正文）'
+export const TOOL_ONLY_REPLY_NOTE = prompt('TOOL_ONLY_REPLY_NOTE')
 
 /**
  * Note appended when a round's tool_calls exceed `MAX_TOOLS_PER_TURN`: the

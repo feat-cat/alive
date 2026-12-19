@@ -10,6 +10,7 @@
  */
 
 import type { MakersContext } from './_shared.ts'
+import { prompt, replacePrompt } from './_prompts.ts'
 
 export interface PersonaInput {
   /** Human-readable current wall-clock, e.g. "2026-09-18 星期五 14:30". */
@@ -97,10 +98,8 @@ export function buildPersona(input: PersonaInput): string {
     ? memory
     : '（记忆还空着。这会正常。）'
 
-  return [
-    `现在是 ${input.nowText}。`,
-    '',
-    '## 我的记忆（MEMORY.md）',
-    memoryBlock,
-  ].join('\n')
+  return replacePrompt(prompt('PERSONA_HEAD'), {
+    TIME: input.nowText,
+    MEMORY: memoryBlock,
+  })
 }

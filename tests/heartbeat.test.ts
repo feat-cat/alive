@@ -17,7 +17,7 @@ import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
-import { runHeartbeat, DECISION_SYSTEM } from '../agents/heartbeat.ts'
+import { runHeartbeat, HEARTBEAT_SYSTEM } from '../agents/heartbeat.ts'
 import { setLlmRetryForTesting } from '../agents/_llm.ts'
 import { dateKey, INITIAL_MEMORY_SEED } from '../agents/_memory.ts'
 import { SELF_ID, type Env } from '../agents/_shared.ts'
@@ -588,34 +588,34 @@ describe('runHeartbeat', () => {
     assert.equal(blob.blobMap.get('memory/MEMORY.md'), '# 我的记忆\n我是小蓝，喜欢安静地写代码。')
   })
 
-  test('DECISION_SYSTEM leads with how-to-speak demonstrations, then explains heartbeat/compact history', () => {
+  test('HEARTBEAT_SYSTEM leads with how-to-speak demonstrations, then explains heartbeat/compact history', () => {
     // The persona is now demonstration-style: concrete speaking examples, not
     // abstract philosophy ("能一句话说完" / "不要解释自己" / "有感受，不要总结").
-    assert.match(DECISION_SYSTEM, /能一句话说完/)
-    assert.match(DECISION_SYSTEM, /不要解释自己/)
-    assert.match(DECISION_SYSTEM, /有感受，不要总结/)
-    assert.match(DECISION_SYSTEM, /作为一个AI/)
+    assert.match(HEARTBEAT_SYSTEM, /能一句话说完/)
+    assert.match(HEARTBEAT_SYSTEM, /不要解释自己/)
+    assert.match(HEARTBEAT_SYSTEM, /有感受，不要总结/)
+    assert.match(HEARTBEAT_SYSTEM, /作为一个AI/)
     // The [system: …]-marker identity guidance still follows the persona block.
-    assert.match(DECISION_SYSTEM, /不是用户说的/)
-    assert.match(DECISION_SYSTEM, /\[system: heartbeat\]/)
-    assert.match(DECISION_SYSTEM, /\[system: compact\]/)
-    assert.match(DECISION_SYSTEM, /没有 \[system: …\] 前缀的消息才是真实的对话/)
+    assert.match(HEARTBEAT_SYSTEM, /不是用户说的/)
+    assert.match(HEARTBEAT_SYSTEM, /\[system: heartbeat\]/)
+    assert.match(HEARTBEAT_SYSTEM, /\[system: compact\]/)
+    assert.match(HEARTBEAT_SYSTEM, /没有 \[system: …\] 前缀的消息才是真实的对话/)
     // The speaking demonstration is the first impression — the mechanism
     // explanation comes after it, not before.
-    assert.ok(DECISION_SYSTEM.indexOf('你不是聊天机器人') < DECISION_SYSTEM.indexOf('[system: '))
-    assert.ok(DECISION_SYSTEM.indexOf('能一句话说完') < DECISION_SYSTEM.indexOf('[system: '))
+    assert.ok(HEARTBEAT_SYSTEM.indexOf('你不是聊天机器人') < HEARTBEAT_SYSTEM.indexOf('[system: '))
+    assert.ok(HEARTBEAT_SYSTEM.indexOf('能一句话说完') < HEARTBEAT_SYSTEM.indexOf('[system: '))
   })
 
-  test('DECISION_SYSTEM stays in its solitude narrative — chat-only conversation-mode never leaks in', () => {
+  test('HEARTBEAT_SYSTEM stays in its solitude narrative — chat-only conversation-mode never leaks in', () => {
     // The "someone is talking to you" block lives only in agents/chat.ts. A
     // heartbeat prompt must keep the solitude framing even when it reads chat
     // history in the shared stream — the two modes stay distinguishable.
-    assert.doesNotMatch(DECISION_SYSTEM, /有人正在和你说话/)
-    assert.doesNotMatch(DECISION_SYSTEM, /万能问题/)
-    assert.doesNotMatch(DECISION_SYSTEM, /少用工具，多用好奇/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /有人正在和你说话/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /万能问题/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /少用工具，多用好奇/)
     // The new distinction line still keeps the solitude voice first.
-    assert.match(DECISION_SYSTEM, /把这段独处过好/)
-    assert.match(DECISION_SYSTEM, /好好跟人说话/)
+    assert.match(HEARTBEAT_SYSTEM, /把这段独处过好/)
+    assert.match(HEARTBEAT_SYSTEM, /好好跟人说话/)
   })
 
   test('the system message sent to the gateway is unique and first', async () => {
@@ -736,10 +736,13 @@ describe('heartbeat reply-user awareness', () => {
     assert.match(trigger, /现在就回他/)
     assert.match(trigger, /像聊天一样说话/)
     assert.match(trigger, /不用写日记/)
-    // The system prompt gains the chat conversation-mode section.
+    assert.match(trigger, /他还在等你的话/)
+    // The system prompt is now CONSTANT (persona + HEARTBEAT_SYSTEM): reply-user
+    // guidance lives in the trigger text, never as a chat-mode system section.
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
-    assert.match(system.content, /有人正在和你说话/)
+    assert.doesNotMatch(system.content, /有人正在和你说话/)
+    assert.match(system.content, /你不是聊天机器人/)
   })
 
   test('a pending assistant reply keeps the solitude trigger and prompt', async () => {
@@ -750,6 +753,7 @@ describe('heartbeat reply-user awareness', () => {
     const trigger = newestHeartbeatTrigger(decision)
     assert.ok(trigger, 'the wake trigger is present')
     assert.match(trigger, /此刻想做什么就做什么/)
+    assert.match(trigger, /如果你的决定需要工具，直接调用它们/)
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
     assert.doesNotMatch(system.content, /有人正在和你说话/)
@@ -769,7 +773,7 @@ describe('heartbeat reply-user awareness', () => {
     assert.match(trigger, /现在就回他/)
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
-    assert.match(system.content, /有人正在和你说话/)
+    assert.doesNotMatch(system.content, /有人正在和你说话/)
   })
 
   test('a pending image-user message also counts as a real user message', async () => {
@@ -787,5 +791,23 @@ describe('heartbeat reply-user awareness', () => {
     const trigger = newestHeartbeatTrigger(decision)
     assert.ok(trigger, 'the wake trigger is present')
     assert.match(trigger, /现在就回他/)
+  })
+
+  test('a DND-blocked row is NOT a real user message — heartbeat stays in solitude mode (dnd-blocked fix)', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    // DND gate swallowed a timer message by design — persisted as role 'user' but
+    // kind='dnd-blocked'. The next heartbeat must NOT switch into reply-user mode.
+    store.addMessage(SELF_ID, { role: 'user', content: '[system: timer] 提醒喝水', metadata: { kind: 'dnd-blocked', source: 'timer', dndBlocked: true } })
+    const { decision } = await runDecisionWith(store)
+
+    const trigger = newestHeartbeatTrigger(decision)
+    assert.ok(trigger, 'the wake trigger is present')
+    // Solitude trigger — the blocked timer message is not someone waiting.
+    assert.match(trigger, /此刻想做什么就做什么/)
+    assert.doesNotMatch(trigger, /现在就回他/)
+    // The system stays in the solitude narrative.
+    const system = decision.messages.find((message) => message.role === 'system')
+    assert.ok(system, 'a system message exists')
+    assert.doesNotMatch(system.content, /有人正在和你说话/)
   })
 })
