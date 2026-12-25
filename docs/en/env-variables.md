@@ -11,6 +11,7 @@
 | `ALIVE_MCP_SERVERS` | No | `context.env` | Comma-separated list of public MCP server root URLs. Each server's tools are injected as `<name>_<tool>`. Supports the `name:https://…` short prefix and a `#token` after the URL. https only; unreachable servers are skipped (best-effort). |
 | `ALIVE_AUTH_TOKEN` | No* | `context.env` (`authToken`) | Optional Bearer token. When set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>` (exact, case-sensitive comparison; note: not timing-safe). **Required for any public deployment.** |
 | `ALIVE_LLM_EXTRA` | No | `context.env` (`parseLlmExtraEnv`) | Optional **raw JSON object** string whose top-level properties are merged (highest priority) into every LLM request body sent to the AI Gateway. Overrides fixed defaults like `temperature`, `max_tokens`, `reasoning_effort`. alive does NOT parse/validate the content — it only passes it through. Invalid JSON is ignored silently. |
+| `ALIVE_MAX_TOOLS` | No | `context.env` (`resolveMaxTools`) | Max tools executed per LLM round, **shared by chat and heartbeat**. A positive integer → that value (**clamped to 8** as a hard ceiling); `0` → **tools disabled** (no tool definitions are sent to the model, an equivalent of a pure-text conversation); unset/invalid/negative → the default `MAX_TOOLS_PER_TURN` (4). |
 | `ALIVE_DND_SOURCES` | No | `context.env` (`resolveDndSources`) | Comma-separated list of sources the AI may block via `dnd_set` (default `user,heartbeat,timer`). A `none` marker anywhere disables DND entirely (no `dnd_set`/`dnd_clear`/`dnd_get` tools are registered). Custom sources (e.g. `mail`) are allowed. The decision always keys on the request body's `source` field. |
 
 > *`ALIVE_AUTH_TOKEN` is marked "No" in the table, but it's **mandatory for public deployments** — otherwise anonymous callers can both read the agent's private thinking and the full archive, and POST `{ "source": "heartbeat" }` to trigger billed LLM turns.
@@ -67,6 +68,21 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 - **Any other comma-separated list** (e.g. `heartbeat,timer,user,mail`) → that exact, de-duplicated set becomes what the AI may block. `user` is blockable too. Unknown / custom names (like `mail`) are valid blockable sources.
 - **Contains `none` anywhere** (alone or mixed, e.g. `timer,none`, `none,mail`) → DND is **fully disabled**: no `dnd_set` / `dnd_clear` / `dnd_get` tool is registered for the AI and no incoming message is ever blocked. `none` wins over every other source.
 - The DND judgment always keys **only** on the request body's `source` field; a source that is not in the blockable set simply cannot be blocked.
+
+## ALIVE_MAX_TOOLS in detail
+
+`resolveMaxTools` (`_shared.ts`) reads it (only from `context.env`) to control **how many tools the model may run per round of an LLM loop**, and it is **shared by chat and heartbeat** (both the JSON and streaming chat paths in `chat.ts`, plus `heartbeat.ts`, go through the same `resolveMaxTools`). It replaces the previously hard-coded `MAX_TOOLS_PER_TURN=4`.
+
+- **Positive integer** → that value, but **clamped to `MAX_TOOLS_PER_TURN_CAP=8`**: a typo'd huge number (e.g. `999`) must not flood a single round's context or spend — the cumulative `TOOL_RESULT_CONTEXT_BUDGET` still bounds the turn, but capping the per-round batch keeps each round's context pressure predictable. 8 is twice the sane default of 4, generous enough for a bigger parallel batch.
+- **`0`** → **tools disabled**: neither chat nor heartbeat sends any tool definition to the model (`tools: []`), making it a pure-text responder — and it never crashes. Suits an agent you only want for plain conversation / diary.
+- **Unset / empty / non-numeric / negative** → the default `MAX_TOOLS_PER_TURN=4`. Only a pure unsigned integer is accepted (`"3"`, `"007"`, `"12"` are valid; `"-1"`, `"4.5"`, `"abc"`, `" 3"` fall back).
+
+Examples:
+```
+ALIVE_MAX_TOOLS=8      # up to 8 tools per round (clamped ceiling)
+ALIVE_MAX_TOOLS=0      # disable all tools (pure-text conversation)
+ALIVE_MAX_TOOLS=2      # up to 2 tools per round, more sparing
+```
 
 ## How to configure
 

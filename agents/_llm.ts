@@ -13,8 +13,9 @@
 import {
   DEFAULT_MAX_TURNS,
   DEFAULT_MODEL,
+  envString,
   LLM_TIMEOUT_MS,
-  MAX_TOOLS_PER_TURN,
+  resolveMaxTools,
   TOOL_RESULT_CONTEXT_BUDGET,
   type MakersContext,
 } from './_shared.ts'
@@ -437,11 +438,48 @@ export function parseGatewayModel(raw: string): ParsedModel {
 }
 
 /**
+ * Environment variable name carrying the optional "request parameter passthrough"
+ * JSON object. See `parseLlmExtraEnv` for how it is merged into every LLM request.
+ */
+export const LLM_EXTRA_ENV = 'ALIVE_LLM_EXTRA'
+
+/**
+ * Parse `ALIVE_LLM_EXTRA` (read only from `context.env`, never process.env) into
+ * a plain object that overrides the fixed default LLM request parameters.
+ *
+ * The value is a RAW JSON object string — alive does NOT parse, validate or
+ * interpret its contents, it only passes the object's top-level properties
+ * through into the AI-gateway request body (merged LAST so it wins over every
+ * hard-coded default like `temperature` / `max_tokens` / `reasoning_effort`).
+ *
+ * Failure handling: an unset var, a non-string value, or invalid JSON all
+ * degrade silently to `{}` (the request keeps its defaults) — a malformed
+ * config must never crash or fail an LLM request.
+ */
+export function parseLlmExtraEnv(context: MakersContext): Record<string, unknown> {
+  const raw = envString(context, LLM_EXTRA_ENV)
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    // Invalid JSON → ignore silently; the fixed defaults stand.
+    return {}
+  }
+}
+
+/**
  * Build the OpenAI-compatible request body shared by the blocking
  * (`stream: false`) and streaming (`stream: true`) completion calls.
  * DeepSeek V4's strict serde requires the `name` fields on non-system
  * messages and the OpenAI-standard tool wrappers, so outbound messages are
  * normalized here exactly like `singleCall` did before the extraction.
+ *
+ * `extraBody` (from `ALIVE_LLM_EXTRA`, see `parseLlmExtraEnv`) is spread LAST
+ * so its keys override every default already placed on the body — it is the
+ * highest-priority layer for request-parameter passthrough.
  */
 export function buildChatBody(
   gateway: GatewayEnv,
@@ -450,6 +488,7 @@ export function buildChatBody(
   temperature: number,
   maxTokens: number | undefined,
   stream: boolean,
+  extraBody?: Record<string, unknown>,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: gateway.model,
@@ -482,6 +521,8 @@ export function buildChatBody(
     }))
   }
   if (maxTokens !== undefined) body.max_tokens = maxTokens
+  // Highest priority: `ALIVE_LLM_EXTRA` overrides every default above.
+  if (extraBody && Object.keys(extraBody).length > 0) Object.assign(body, extraBody)
   return body
 }
 
@@ -732,8 +773,9 @@ async function singleCall(
   const gateway = requireGatewayEnv(context)
   // `buildChatBody` re-applies the strict-serif normalization (role-derived
   // `name` + OpenAI-standard `tool_calls` wrappers) exactly as before, so
-  // the upstream payload shape never changes across retries.
-  const body = buildChatBody(gateway, messages, tools, temperature, maxTokens, false)
+  // the upstream payload shape never changes across retries. `ALIVE_LLM_EXTRA`
+  // (request-parameter passthrough) is merged last, overriding every default.
+  const body = buildChatBody(gateway, messages, tools, temperature, maxTokens, false, parseLlmExtraEnv(context))
   return withLlmRetry(() => singleCallAttempt(gateway, conversationId, body, signal), signal)
 }
 
@@ -868,10 +910,10 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
     }
 
     // Per-round cap (P1-1): the assistant message and the execution loop share
-    // the SAME truncated array, so a round that requests more than
-    // MAX_TOOLS_PER_TURN tools never leaves dangling `tool_calls` on the wire —
+    // the SAME truncated array, so a round that requests more tools than the
+    // budget (resolveMaxTools) never leaves dangling `tool_calls` on the wire —
     // every id the next request sees has a matching role:'tool' result.
-    const callsToRun = toolCalls.slice(0, MAX_TOOLS_PER_TURN)
+    const callsToRun = toolCalls.slice(0, resolveMaxTools(context))
     const assistantMessage: LlmMessage = { role: 'assistant', content, tool_calls: callsToRun }
     current.push(assistantMessage)
     const roundResults: ToolRunRecord[] = []
@@ -940,10 +982,10 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
         })
       }
     }
-    // The 5th+ tool calls were cut this round — tell the model so it knows the
+    // The budget+ tools were cut this round — tell the model so it knows the
     // work was NOT done (P2-5). Only when a truncation actually happened.
     if (toolCalls.length > callsToRun.length) {
-      current.push(truncatedToolsNote(MAX_TOOLS_PER_TURN, toolCalls.length))
+      current.push(truncatedToolsNote(resolveMaxTools(context), toolCalls.length))
     }
     turnRecords.push({
       turn: turns,
@@ -1127,7 +1169,9 @@ function buildAccumulatedToolCalls(
 export async function streamChatCompletion(options: StreamChatCompletionOptions): Promise<StreamChatResult> {
   const { context, conversationId, messages, tools, signal, temperature = 0.6, maxTokens, onDelta, onReasoning, onToolCalls } = options
   const gateway = requireGatewayEnv(context)
-  const body = buildChatBody(gateway, messages, tools, temperature, maxTokens, true)
+  // `ALIVE_LLM_EXTRA` (request-parameter passthrough) is merged last, so it
+  // overrides the hard-coded temperature / maxTokens defaults on the stream body.
+  const body = buildChatBody(gateway, messages, tools, temperature, maxTokens, true, parseLlmExtraEnv(context))
   // Retry only the fetch + status check: once the gateway accepts the request
   // (2xx) the stream begins, and a mid-stream failure is NEVER retried — it
   // propagates to the caller (existing behaviour). Each fetch attempt owns its

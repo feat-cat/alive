@@ -37,7 +37,6 @@
  */
 import {
   CHAT_TIMEOUT_MESSAGE,
-  MAX_TOOLS_PER_TURN,
   SELF_ID,
   STORE_READ_LIMIT,
   TOOL_RESULT_CONTEXT_BUDGET,
@@ -50,6 +49,7 @@ import {
   nowIso,
   requireAuth,
   resolveConversationId,
+  resolveMaxTools,
   sseDone,
   sseEvent,
   type MakersContext,
@@ -339,13 +339,17 @@ export async function runChat(
   // Feature ②: mark the turn active so a concurrent user message queues instead
   // of forking a competing turn. Cleared in the finally below.
   await setActiveTurn(context, conversationId, activeTurnMarker())
+  // Operator-configurable per-round tool budget (chat + heartbeat share it via
+  // `ALIVE_MAX_TOOLS`). 0 disables tools entirely: pass `tools: []` so the model
+  // is a pure text responder (no tool definitions reach the gateway).
+  const maxTools = resolveMaxTools(context)
   try {
     const result = await chatCompletionWithVisionFallback(
       {
         context,
         conversationId,
         messages: baseMessages,
-        tools: tools.definitions,
+        tools: maxTools === 0 ? [] : tools.definitions,
         toolRunner: tools.run,
         maxTurns: CHAT_MAX_TURNS,
         signal: budget.signal,
@@ -675,6 +679,10 @@ async function* streamChatTurn(
   // image parts stripped and any further tool media dropped, so the streamed
   // turn never 400-loops on a `blob_read asMedia` image.
   let stripToolMedia = false
+  // Operator-configurable per-round tool budget (chat + heartbeat share it via
+  // `ALIVE_MAX_TOOLS`). 0 disables tools: EMPTY_TOOLS (definitions: []) is used
+  // for EVERY round so the model is a pure text responder.
+  const maxTools = resolveMaxTools(context)
 
   for (let turn = 1; turn <= CHAT_MAX_TURNS; turn += 1) {
     if (signal?.aborted) throw abortError()
@@ -683,8 +691,9 @@ async function* streamChatTurn(
     if (drained.length > 0) current = [...current, ...drained]
     // Last round: tools are withheld so the model MUST answer in words — it
     // can't end the conversation with a tool call. (The persona/memory already
-    // explains this so the model isn't surprised.)
-    const turnTools = turn >= CHAT_MAX_TURNS ? EMPTY_TOOLS : tools
+    // explains this so the model isn't surprised.) With tools disabled the
+    // model never sees definitions on any round.
+    const turnTools = maxTools === 0 || turn >= CHAT_MAX_TURNS ? EMPTY_TOOLS : tools
     let round: { fullText: string; reasoning: string; toolCalls: LlmToolCall[] }
     try {
       round = yield* streamOneTurn(context, conversationId, current, turnTools, signal)
@@ -725,7 +734,7 @@ async function* streamChatTurn(
     // Per-round cap (P1-1): the assistant message and the execution loop share
     // the SAME truncated array so a round requesting more than MAX_TOOLS_PER_TURN
     // tools never leaves dangling tool_calls on the wire.
-    const callsToRun = toolCalls.slice(0, MAX_TOOLS_PER_TURN)
+    const callsToRun = toolCalls.slice(0, resolveMaxTools(context))
     current = [...current, { role: 'assistant', content: fullText, tool_calls: callsToRun }]
     const roundToolResults: ToolRunRecord[] = []
     let budgetExceeded = false
@@ -780,7 +789,7 @@ async function* streamChatTurn(
     // The 5th+ tool calls were cut this round — tell the model so it knows the
     // work was NOT done (P2-5). Only when a truncation actually happened.
     if (toolCalls.length > callsToRun.length) {
-      current = [...current, truncatedToolsNote(MAX_TOOLS_PER_TURN, toolCalls.length)]
+      current = [...current, truncatedToolsNote(resolveMaxTools(context), toolCalls.length)]
     }
 
     // Archive this round's own thinking/prose (chatlog-only, never the store)

@@ -52,6 +52,40 @@ export const LLM_TIMEOUT_MS = 90_000
 export const MAX_TOOLS_PER_TURN = 4
 
 /**
+ * Hard ceiling for the operator-configurable `ALIVE_MAX_TOOLS` value
+ * (`resolveMaxTools`). An unbounded value lets a typo (or a very large number)
+ * flood the model context with tool results on a single round — the cumulative
+ * `TOOL_RESULT_CONTEXT_BUDGET` still bounds the turn, but capping the per-round
+ * batch keeps each round's context pressure predictable. 8 is twice the sane
+ * default of 4, generous enough for a bigger parallel batch while still small.
+ */
+export const MAX_TOOLS_PER_TURN_CAP = 8
+
+/** Environment variable that overrides the per-round tool budget (see below). */
+export const MAX_TOOLS_ENV = 'ALIVE_MAX_TOOLS'
+
+/**
+ * Resolve the per-round tool budget from `ALIVE_MAX_TOOLS` (read via
+ * `context.env` — never `process.env`, the project iron rule). Chat and
+ * heartbeat share this single setting so both paths behave identically.
+ *
+ * - positive integer → that value, clamped to `MAX_TOOLS_PER_TURN_CAP` (8);
+ * - `0` → **tools disabled**: callers pass `tools: []` so the model is a pure
+ *   text responder (no tool definitions reach the gateway);
+ * - unset / non-integer / negative → the default `MAX_TOOLS_PER_TURN` (4).
+ */
+export function resolveMaxTools(context: MakersContext): number {
+  const raw = envString(context, MAX_TOOLS_ENV)
+  if (!raw) return MAX_TOOLS_PER_TURN
+  // A pure unsigned integer only — rejects signs, decimals, whitespace and junk
+  // ("3", "007", "12" are valid; "-1", "4.5", "abc", " 3" are not).
+  if (!/^\d+$/.test(raw)) return MAX_TOOLS_PER_TURN
+  const value = Number(raw)
+  if (value === 0) return 0
+  return Math.min(value, MAX_TOOLS_PER_TURN_CAP)
+}
+
+/**
  * Total budget for tool-result text回填 into the model context across ONE turn
  * (P1-2). A chat turn can run 32 rounds × 4 tools; without a cumulative clamp
  * the context would grow unboundedly (and the request would burn money). 32K

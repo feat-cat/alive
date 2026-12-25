@@ -6,7 +6,7 @@
 import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, toolResultContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
+import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, parseLlmExtraEnv, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, toolResultContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
 import { gatewayEnv, makeContext } from './_helpers.ts'
 
 /** Instant retries for the test suite: retries still happen, but never sleep. */
@@ -1399,6 +1399,116 @@ describe('multimodal content (image parts)', () => {
     )
     const sent = (body.messages as Array<{ role: string; content: unknown }>)[0]
     assert.equal(sent?.content, 'hi')
+  })
+})
+
+describe('request-parameter passthrough (ALIVE_LLM_EXTRA)', () => {
+  const gateway = { apiKey: 'k', baseUrl: 'https://gateway.test', model: 'm' }
+
+  test('parseLlmExtraEnv parses a raw JSON object from context.env', () => {
+    const parsed = parseLlmExtraEnv(makeContext({
+      env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '{"reasoning_effort":"high","thinking":{"type":"enabled"}}' },
+    }))
+    assert.deepEqual(parsed, { reasoning_effort: 'high', thinking: { type: 'enabled' } })
+  })
+
+  test('parseLlmExtraEnv returns {} when unset, empty or non-object JSON', () => {
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: gatewayEnv() })), {})
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '' } })), {})
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '   ' } })), {})
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '[1,2,3]' } })), {})
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '"str"' } })), {})
+  })
+
+  test('parseLlmExtraEnv silently ignores invalid JSON (does not crash)', () => {
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '{not json' } })), {})
+    assert.deepEqual(parseLlmExtraEnv(makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '{"temperature":' } })), {})
+  })
+
+  test('buildChatBody without extraBody keeps the fixed defaults', () => {
+    const body = buildChatBody(gateway, [{ role: 'user', content: 'hi' }], undefined, 0.7, 600, false)
+    assert.equal(body.temperature, 0.7)
+    assert.equal(body.max_tokens, 600)
+    assert.ok(!('reasoning_effort' in body))
+  })
+
+  test('extraBody overrides same-named defaults (temperature / max_tokens / reasoning_effort)', () => {
+    const body = buildChatBody(
+      { ...gateway, reasoningEffort: 'none' },
+      [{ role: 'user', content: 'hi' }],
+      undefined,
+      0.7,
+      600,
+      false,
+      { temperature: 0.2, max_tokens: 2000, reasoning_effort: 'high' },
+    )
+    assert.equal(body.temperature, 0.2)
+    assert.equal(body.max_tokens, 2000)
+    assert.equal(body.reasoning_effort, 'high')
+    // Unrelated extra keys pass through untouched.
+    assert.equal(body.model, 'm')
+    assert.equal(body.stream, false)
+  })
+
+  test('extraBody adds new keys without disturbing defaults', () => {
+    const body = buildChatBody(
+      gateway,
+      [{ role: 'user', content: 'hi' }],
+      undefined,
+      0.7,
+      undefined,
+      false,
+      { thinking: { type: 'enabled' }, top_p: 0.9 },
+    )
+    assert.equal(body.temperature, 0.7)
+    assert.deepEqual(body.thinking, { type: 'enabled' })
+    assert.equal(body.top_p, 0.9)
+  })
+
+  test('chatCompletion merges ALIVE_LLM_EXTRA into the non-stream request body', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    })
+
+    await chatCompletion({
+      context: makeContext({
+        env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '{"temperature":0.1,"reasoning_effort":"low","top_p":0.5}' },
+      }),
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      maxTurns: 1,
+      temperature: 0.6,
+      maxTokens: 600,
+    })
+
+    assert.ok(bodies.length >= 1, 'at least one request body was captured')
+    const sent = bodies[0] ?? {}
+    assert.equal(sent.temperature, 0.1)
+    assert.equal(sent.reasoning_effort, 'low')
+    assert.equal(sent.top_p, 0.5)
+  })
+
+  test('chatCompletion with invalid ALIVE_LLM_EXTRA falls back to defaults (no crash)', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+    })
+
+    await chatCompletion({
+      context: makeContext({ env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '{broken json' } }),
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      maxTurns: 1,
+      temperature: 0.6,
+      maxTokens: 600,
+    })
+
+    const sent = bodies[0] ?? {}
+    assert.equal(sent.temperature, 0.6)
+    assert.equal(sent.max_tokens, 600)
   })
 })
 
