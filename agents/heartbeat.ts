@@ -31,8 +31,8 @@ import {
   nowIso,
   type MakersContext,
 } from './_shared.ts'
-import { chatCompletion, type ChatResult } from './_llm.ts'
-import { TURN_ACTIVE_MS } from './chat.ts'
+import { type ChatResult } from './_llm.ts'
+import { TURN_ACTIVE_MS, chatCompletionWithVisionFallback } from './chat.ts'
 import { buildPersona, humanNowText, readTimeZone } from './_persona.ts'
 import { prompt, replacePrompt } from './_prompts.ts'
 import { getState, updateState, type AgentState } from './_state.ts'
@@ -203,10 +203,12 @@ export async function runHeartbeat(
     memoryContent: memory ? clampMemoryForContext(memory) : '',
   })
 
-  // Heartbeat is a TEXT-ONLY turn: image-user rows from past chats are
-  // collapsed back to their text parts so a vision-less model never receives a
-  // base64 content array and 400s every wake-up.
-  const history = await loadMessages(context, conversationId, { stripImages: true })
+  // Heartbeat is multimodal-capable like chat: image-user rows from past chats
+  // are restored as real `image_url` content parts so a vision-capable model
+  // sees the pictures. If the gateway rejects image input (vision-less model),
+  // `chatCompletionWithVisionFallback` degrades the retry to text — no base64
+  // ever reaches a model that cannot see.
+  const history = await loadMessages(context, conversationId)
 
   // Short-turn budget: abort the LLM loop at PLAY_TURN_TIMEOUT_MS and when the
   // platform signal fires. The same signal is threaded into the tool registry
@@ -241,7 +243,7 @@ export async function runHeartbeat(
   const activeMarker: ActiveTurn = { startedAt: Date.now(), expiresAt: Date.now() + TURN_ACTIVE_MS }
   await setActiveTurn(context, conversationId, activeMarker)
   try {
-    result = await chatCompletion({
+    result = await chatCompletionWithVisionFallback({
       context,
       conversationId,
       messages: [

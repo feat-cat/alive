@@ -504,7 +504,7 @@ describe('runHeartbeat', () => {
     assert.doesNotMatch(trigger?.content ?? '', /## 我的记忆/)
   })
 
-  test('heartbeat completes with an image-user history row as text — no base64 sent (P1)', async () => {
+  test('heartbeat replays image-user history rows to the gateway as image_url parts (multimodal, like chat)', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
     store.addMessage(SELF_ID, {
       role: 'user',
@@ -532,17 +532,142 @@ describe('runHeartbeat', () => {
     assert.ok(result.text.includes('醒来，一切还好。'))
     assert.ok(bodies.length >= 1)
     const decision = bodies[0] as { messages: Array<{ role: string; content: unknown }> }
+    // The image-user history row reaches the gateway as a real multimodal
+    // content array (image_url part preserved) — same as interactive chat.
+    const imageRow = decision.messages.find((message) => message.role === 'user' && Array.isArray(message.content))
+    assert.ok(imageRow, 'an image-user row is restored to a content array')
+    const parts = imageRow?.content as Array<{ type: string; text?: string; image_url?: { url: string } }>
+    assert.deepEqual(parts[1], { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } })
+    // The text part and the wake trigger are still present.
     const all = JSON.stringify(decision.messages)
-    // The vision-less heartbeat must never forward the base64/image_url JSON
-    // (which would 400 on a vision-less gateway every wake-up).
-    assert.ok(!all.includes('image_url'))
-    assert.ok(!all.includes('data:image'))
-    assert.ok(!all.includes('base64'))
-    // The image row is still visible to the model as a text placeholder.
-    assert.ok(all.includes('「图片已发送」'))
     assert.ok(all.includes('看看这张图'))
-    // The wake trigger is still present.
     assert.ok(all.includes('此刻想做什么就做什么'))
+    // The old collapse placeholder is NOT used on a vision-capable first attempt.
+    assert.ok(!all.includes('「图片已发送」'))
+  })
+
+  test('vision-unsupported 400: heartbeat degrades once and retries text-only with the system note', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: JSON.stringify([
+        { type: 'text', text: '看看这张图' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } },
+      ]),
+      metadata: { kind: 'image-user', hasImage: true },
+    })
+    store.addMessage(SELF_ID, { role: 'assistant', content: '早前回复', metadata: { logKind: 'chat' } })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const context = withGatewayEnv(store)
+    const bodies: Array<Record<string, unknown>> = []
+    let calls = 0
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      calls += 1
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      if (calls === 1) {
+        return new Response('{"error":"image_url is not supported by this model"}', { status: 400 })
+      }
+      return new Response(JSON.stringify(llmTextResponse('抱歉我看不了图，你把内容告诉我吧。')), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const result = await runHeartbeat(context)
+
+    // 1 multimodal attempt → vision-400 → 1 degraded text-only retry that succeeds.
+    assert.equal(calls, 2)
+    assert.ok(result.text.includes('抱歉我看不了图'))
+
+    // First request carries the image_url parts (vision attempt).
+    const first = bodies[0]?.messages as Array<{ role: string; content: unknown }>
+    assert.ok(JSON.stringify(first).includes('image_url'))
+
+    // Second request is fully text-only and the system prompt gained the note.
+    const second = bodies[1]?.messages as Array<{ role: string; content: unknown }>
+    const secondAll = JSON.stringify(second)
+    assert.ok(!secondAll.includes('image_url'))
+    assert.ok(!secondAll.includes('data:image'))
+    assert.ok(!secondAll.includes('base64'))
+    assert.match(String(second[0]?.content), /当前模型不支持视觉输入/)
+    // The degraded user row is plain text (text part kept, image folded).
+    const degradedUser = second.find((message) => message.role === 'user' && Array.isArray(message.content) === false)
+    assert.ok(degradedUser && typeof degradedUser.content === 'string')
+    assert.match(degradedUser.content, /看看这张图/)
+  })
+
+  test('non-vision gateway error (503) is NOT retried through the vision path', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: JSON.stringify([
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } },
+      ]),
+      metadata: { kind: 'image-user', hasImage: true },
+    })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const context = withGatewayEnv(store)
+    let calls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1
+      return new Response('{"error":"upstream burst"}', { status: 503 })
+    })
+
+    await assert.rejects(() => runHeartbeat(context), /AI gateway HTTP 503/)
+    // The transient-retry budget ran inside the LLM layer, but no vision
+    // degradation ever fired — a 503 is not a vision-unsupported 400.
+    assert.ok(calls >= 1)
+  })
+
+  test('heartbeat blob_read asMedia tool media is kept on the vision attempt and stripped on the degraded retry', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    const blob = makeMockBlobStore({ 'projects/eo-self/photo.png': 'fake-png' })
+    injectBlobStoreForTesting(blob)
+    const context = withGatewayEnv(store)
+    const toolArgs = JSON.stringify({ key: 'photo.png', asMedia: true })
+    const bodies: Array<Record<string, unknown>> = []
+    let calls = 0
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      calls += 1
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      if (calls === 1) {
+        // Round 1: heartbeat asks to look at the photo, gets the media result.
+        return new Response(
+          JSON.stringify({
+            choices: [{
+              message: {
+                content: '我来看看。',
+                tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'blob_read', arguments: toolArgs } }],
+              },
+            }],
+          }),
+          { status: 200 },
+        )
+      }
+      if (calls === 2) {
+        // Round 2 carries the asMedia image → vision-less gateway 400s.
+        return new Response('{"error":"image_url is not supported by this model"}', { status: 400 })
+      }
+      return new Response(JSON.stringify(llmTextResponse('抱歉我无法直接看图。')), { status: 200 })
+    })
+
+    const result = await runHeartbeat(context)
+
+    assert.ok(result.text.includes('抱歉我无法直接看图。'))
+    // 1 tool round + 1 vision-400 + 1 degraded retry.
+    assert.equal(calls, 3)
+    // The vision attempt fed the asMedia image back as an image_url part.
+    const second = bodies[1]?.messages as Array<{ role: string; content: unknown }>
+    const toolRow = [...second].reverse().find((m) => m.role === 'tool')
+    assert.ok(Array.isArray(toolRow?.content), 'tool result carried the media array')
+    assert.ok(JSON.stringify(second).includes('image_url'))
+    // The degraded retry stripped every image part, including the tool media.
+    const third = JSON.stringify(bodies[2]?.messages ?? [])
+    assert.ok(!third.includes('image_url'))
+    assert.ok(!third.includes('data:image'))
+    assert.ok(!third.includes('base64'))
   })
 
   test('system prompt = dynamic wall clock + MEMORY.md self, no MOOD/ENERGY hints', async () => {

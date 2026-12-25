@@ -416,8 +416,12 @@ export async function runChat(
   }
 }
 
-/** Run `chatCompletion`, retrying once WITHOUT images when the gateway rejects them. */
-async function chatCompletionWithVisionFallback(
+/**
+ * Run `chatCompletion`, retrying once WITHOUT images when the gateway rejects
+ * them. Exported so the heartbeat turn (`agents/heartbeat.ts`) shares the exact
+ * same vision-degradation path as interactive chat.
+ */
+export async function chatCompletionWithVisionFallback(
   options: Parameters<typeof chatCompletion>[0],
 ): Promise<Awaited<ReturnType<typeof chatCompletion>>> {
   try {
