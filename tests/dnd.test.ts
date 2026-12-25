@@ -17,15 +17,21 @@ import { mock } from 'node:test'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
 import { onRequest as chatOnRequest, runChat } from '../agents/chat.ts'
 import { setLlmRetryForTesting } from '../agents/_llm.ts'
+import { buildTools } from '../agents/_tools.ts'
 import {
+  ALIVE_DND_SOURCES_ENV,
   applyDndClear,
   applyDndGet,
   applyDndSet,
+  DEFAULT_DND_SOURCES,
   DND_BLOB_KEY,
   DND_MAX_SECONDS,
+  dndDisabled,
   isSourceBlocked,
   normalizeBlocked,
+  parseDndSources,
   resolveDndExpiry,
+  resolveDndSources,
   resolveRequestSource,
   sourceFromBody,
 } from '../agents/_dnd.ts'
@@ -118,13 +124,16 @@ describe('resolveDndExpiry', () => {
 })
 
 describe('sourceFromBody (plan B: body.source only)', () => {
-  test('timer and heartbeat map directly', () => {
+  test('a non-empty string source is returned verbatim (custom sources allowed)', () => {
     assert.equal(sourceFromBody({ source: 'timer' }), 'timer')
     assert.equal(sourceFromBody({ source: 'heartbeat' }), 'heartbeat')
+    assert.equal(sourceFromBody({ source: 'mail' }), 'mail')
+    assert.equal(sourceFromBody({ source: 'unknown' }), 'unknown')
   })
-  test('missing / other / non-object defaults to user', () => {
+  test('missing / non-string / empty defaults to user', () => {
     assert.equal(sourceFromBody({}), 'user')
-    assert.equal(sourceFromBody({ source: 'unknown' }), 'user')
+    assert.equal(sourceFromBody({ source: '' }), 'user')
+    assert.equal(sourceFromBody({ source: 42 }), 'user')
     assert.equal(sourceFromBody('garbage'), 'user')
     assert.equal(sourceFromBody(undefined), 'user')
   })
@@ -143,9 +152,13 @@ describe('resolveRequestSource (body source trusted directly)', () => {
   test('missing / other / non-object defaults to user', () => {
     const context = makeContext({ env: {} })
     assert.equal(resolveRequestSource(context, {}), 'user')
-    assert.equal(resolveRequestSource(context, { source: 'unknown' }), 'user')
     assert.equal(resolveRequestSource(context, { message: 'hi' }), 'user')
     assert.equal(resolveRequestSource(context, undefined), 'user')
+  })
+  test('a non-empty body source is trusted verbatim, even a custom one', () => {
+    const context = makeContext({ env: {} })
+    assert.equal(resolveRequestSource(context, { source: 'unknown' }), 'unknown')
+    assert.equal(resolveRequestSource(context, { source: 'mail' }), 'mail')
   })
   test('request headers are ignored (source-token layer removed)', () => {
     // A leftover x-source-token header changes nothing — the S-1 verification
@@ -153,6 +166,55 @@ describe('resolveRequestSource (body source trusted directly)', () => {
     const context = makeContext({ headers: { 'x-source-token': 'whatever' } })
     assert.equal(resolveRequestSource(context, { source: 'heartbeat' }), 'heartbeat')
     assert.equal(resolveRequestSource(context, { source: 'timer' }), 'timer')
+  })
+})
+
+describe('parseDndSources (ALIVE_DND_SOURCES source set)', () => {
+  test('unset / empty / whitespace defaults to the full set, DND enabled', () => {
+    assert.deepEqual(parseDndSources(undefined), { disabled: false, sources: DEFAULT_DND_SOURCES })
+    assert.deepEqual(parseDndSources(''), { disabled: false, sources: DEFAULT_DND_SOURCES })
+    assert.deepEqual(parseDndSources('   '), { disabled: false, sources: DEFAULT_DND_SOURCES })
+  })
+  test('a bare `none` disables DND entirely', () => {
+    assert.deepEqual(parseDndSources('none'), { disabled: true, sources: [] })
+  })
+  test('`none` mixed with other sources still disables DND (timer,none)', () => {
+    assert.deepEqual(parseDndSources('timer,none'), { disabled: true, sources: [] })
+    assert.deepEqual(parseDndSources('none,mail'), { disabled: true, sources: [] })
+    assert.deepEqual(parseDndSources('user, heartbeat, none, timer'), { disabled: true, sources: [] })
+  })
+  test('a non-none set is used verbatim, de-duplicated in order', () => {
+    assert.deepEqual(parseDndSources('timer'), { disabled: false, sources: ['timer'] })
+    assert.deepEqual(parseDndSources('user,heartbeat,timer'), {
+      disabled: false,
+      sources: ['user', 'heartbeat', 'timer'],
+    })
+    assert.deepEqual(parseDndSources('mail,timer,mail'), {
+      disabled: false,
+      sources: ['mail', 'timer'],
+    })
+  })
+})
+
+describe('dndDisabled / resolveDndSources read context.env only', () => {
+  function env(sources?: string): ReturnType<typeof makeContext> {
+    return makeContext({ env: sources ? { [ALIVE_DND_SOURCES_ENV]: sources } : {} })
+  }
+
+  test('unset env keeps DND enabled and returns the default set', () => {
+    const context = env()
+    assert.equal(dndDisabled(context), false)
+    assert.deepEqual(resolveDndSources(context), DEFAULT_DND_SOURCES)
+  })
+  test('`none` anywhere in the list disables DND (timer,none / none,mail)', () => {
+    assert.equal(dndDisabled(env('timer,none')), true)
+    assert.equal(dndDisabled(env('none,mail')), true)
+    assert.equal(dndDisabled(env('none')), true)
+  })
+  test('a non-none list returns that source set, DND enabled', () => {
+    const context = env('timer,mail')
+    assert.equal(dndDisabled(context), false)
+    assert.deepEqual(resolveDndSources(context), ['timer', 'mail'])
   })
 })
 

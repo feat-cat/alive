@@ -10,6 +10,8 @@
 | `ALIVE_TZ` | No | `context.env.ALIVE_TZ` (`readTimeZone`) | IANA timezone for the wall clock shown to the AI (e.g. `Asia/Shanghai`). EdgeOne Functions run in UTC, so for Beijing time set `ALIVE_TZ=Asia/Shanghai`; unset/empty = function-local timezone; an invalid timezone name makes `Intl.DateTimeFormat` throw and falls back to local. |
 | `ALIVE_MCP_SERVERS` | No | `context.env` | Comma-separated list of public MCP server root URLs. Each server's tools are injected as `<name>_<tool>`. Supports the `name:https://…` short prefix and a `#token` after the URL. https only; unreachable servers are skipped (best-effort). |
 | `ALIVE_AUTH_TOKEN` | No* | `context.env` (`authToken`) | Optional Bearer token. When set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>` (exact, case-sensitive comparison; note: not timing-safe). **Required for any public deployment.** |
+| `ALIVE_LLM_EXTRA` | No | `context.env` (`parseLlmExtraEnv`) | Optional **raw JSON object** string whose top-level properties are merged (highest priority) into every LLM request body sent to the AI Gateway. Overrides fixed defaults like `temperature`, `max_tokens`, `reasoning_effort`. alive does NOT parse/validate the content — it only passes it through. Invalid JSON is ignored silently. |
+| `ALIVE_DND_SOURCES` | No | `context.env` (`resolveDndSources`) | Comma-separated list of sources the AI may block via `dnd_set` (default `user,heartbeat,timer`). A `none` marker anywhere disables DND entirely (no `dnd_set`/`dnd_clear`/`dnd_get` tools are registered). Custom sources (e.g. `mail`) are allowed. The decision always keys on the request body's `source` field. |
 
 > *`ALIVE_AUTH_TOKEN` is marked "No" in the table, but it's **mandatory for public deployments** — otherwise anonymous callers can both read the agent's private thinking and the full archive, and POST `{ "source": "heartbeat" }` to trigger billed LLM turns.
 
@@ -43,6 +45,28 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
   ```
   ALIVE_MCP_SERVERS=sched:https://<mcp-server>#secret,https://b.example.com/mcp#secret
   ```
+
+## ALIVE_LLM_EXTRA in detail
+
+`parseLlmExtraEnv` (`_llm.ts`) reads it (only from `context.env`) and, when the value is a valid **JSON object string**, its **top-level properties are merged (highest priority)** into every LLM request body sent to the AI Gateway — for both **chat and heartbeat** (both go through the same `buildChatBody`).
+
+- alive does **not parse, validate or interpret** the content — it only passes the object's properties through to the request body (`temperature`, `max_tokens`, `top_p`, `reasoning_effort`, `thinking`, …).
+- The merged object is applied **last**, so any key it carries **overrides the fixed defaults** (`temperature`, `max_tokens`, `reasoning_effort`, …).
+- A value that is **unset, empty, not an object, or invalid JSON is silently ignored** (the request keeps its defaults) — a malformed config never crashes or fails an LLM request.
+- Examples:
+  ```
+  ALIVE_LLM_EXTRA={"reasoning_effort":"high","thinking":{"type":"enabled"}}
+  ALIVE_LLM_EXTRA={"temperature":0.2,"max_tokens":2000,"top_p":0.9}
+  ```
+
+## ALIVE_DND_SOURCES in detail
+
+`resolveDndSources` (`_dnd.ts`) reads it (only from `context.env`) to build the set of sources the AI may choose to block with the `dnd_set` tool.
+
+- **Unset / empty / whitespace-only** → the default set `user,heartbeat,timer`, and DND is enabled.
+- **Any other comma-separated list** (e.g. `heartbeat,timer,user,mail`) → that exact, de-duplicated set becomes what the AI may block. `user` is blockable too. Unknown / custom names (like `mail`) are valid blockable sources.
+- **Contains `none` anywhere** (alone or mixed, e.g. `timer,none`, `none,mail`) → DND is **fully disabled**: no `dnd_set` / `dnd_clear` / `dnd_get` tool is registered for the AI and no incoming message is ever blocked. `none` wins over every other source.
+- The DND judgment always keys **only** on the request body's `source` field; a source that is not in the blockable set simply cannot be blocked.
 
 ## How to configure
 

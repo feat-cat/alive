@@ -38,7 +38,7 @@ import {
 } from './_workspace-tools.ts'
 import { executeWebDownload, executeWebFetch, executeWebSearch } from './_web.ts'
 import { buildMcpTools, cachedMcpClients, discoverMcpClients } from './_mcp.ts'
-import { applyDndClear, applyDndGet, applyDndSet } from './_dnd.ts'
+import { applyDndClear, applyDndGet, applyDndSet, dndDisabled, resolveDndSources } from './_dnd.ts'
 import {
   appendDailyLog,
   dateFromDay,
@@ -277,44 +277,54 @@ const DIARY_TOOLS: Array<{
 /**
  * DND (免打扰) tools: the agent's own quiet switch. State lives in the
  * system-reserved `_internal/dnd.json` (AI-invisible / AI-untouchable via the
- * generic blob tools). While a window is active, incoming user/heartbeat/timer
- * messages are persisted into context but not answered until the next turn.
+ * generic blob tools). While a window is active, incoming messages whose body
+ * `source` is in the blocked set are persisted into context but not answered
+ * until the next turn.
+ *
+ * Built per request because the source set is dynamic:
+ *  - `resolveDndSources(context)` provides the blockable sources (from the
+ *    `ALIVE_DND_SOURCES` env var; default user/heartbeat/timer) and drives the
+ *    `dnd_set.blocked` enum.
+ *  - When `dndDisabled(context)` is true (`ALIVE_DND_SOURCES` contains `none`
+ *    anywhere — alone or mixed like `timer,none` / `none,mail`), DND is fully
+ *    disabled and NO dnd tool is registered.
  */
-const DND_TOOLS: Array<{
-  name: string
-  description: string
-  parameters: Record<string, unknown>
-  run: (tc: ToolContext, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }>
-}> = [
-  {
-    name: 'dnd_set',
-    description:
-      '开启免打扰：在指定时间内屏蔽 user/heartbeat/timer 来源的消息（不立即回复，但会进入上下文下次一起处理）。blocked 缺省 = 全部屏蔽；durationSeconds 最长 12 小时（超出截断）；expiresAt 必须是未来时间（ISO 时间戳或毫秒时间戳）；reason 可选。',
-    parameters: {
-      durationSeconds: { type: 'number', description: '免打扰持续秒数（1-43200，默认 43200 = 12 小时；超出截断到 12 小时）' },
-      expiresAt: { type: 'string', description: '截止时间（ISO 时间戳或毫秒时间戳；必须晚于现在；与 durationSeconds 二选一，durationSeconds 优先）' },
-      blocked: {
-        type: 'array',
-        description: '要屏蔽的来源数组：user / heartbeat / timer（缺省 = 三者全屏蔽）',
-        items: { type: 'string', enum: ['user', 'heartbeat', 'timer'] },
+function buildDndTools(context: MakersContext): ToolEntry[] {
+  if (dndDisabled(context)) return []
+  const sources = resolveDndSources(context)
+  const enumValues = [...sources]
+  const sourcesText = sources.join(' / ')
+  return [
+    {
+      name: 'dnd_set',
+      description:
+        `开启免打扰：在指定时间内屏蔽 ${sourcesText} 来源的消息（不立即回复，但会进入上下文下次一起处理）。blocked 缺省 = 全部屏蔽；durationSeconds 最长 12 小时（超出截断）；expiresAt 必须是未来时间（ISO 时间戳或毫秒时间戳）；reason 可选。`,
+      parameters: {
+        durationSeconds: { type: 'number', description: '免打扰持续秒数（1-43200，默认 43200 = 12 小时；超出截断到 12 小时）' },
+        expiresAt: { type: 'string', description: '截止时间（ISO 时间戳或毫秒时间戳；必须晚于现在；与 durationSeconds 二选一，durationSeconds 优先）' },
+        blocked: {
+          type: 'array',
+          description: `要屏蔽的来源数组：${sourcesText}（缺省 = 全部屏蔽）`,
+          items: { type: 'string', enum: enumValues },
+        },
+        reason: { type: 'string', description: '可选原因（≤200 字，写入状态，AI 下次能看到）' },
       },
-      reason: { type: 'string', description: '可选原因（≤200 字，写入状态，AI 下次能看到）' },
+      run: (tc, args) => applyDndSet(tc.context, args),
     },
-    run: (tc, args) => applyDndSet(tc.context, args),
-  },
-  {
-    name: 'dnd_clear',
-    description: '关闭免打扰：删除当前免打扰状态。',
-    parameters: {},
-    run: (tc) => applyDndClear(tc.context),
-  },
-  {
-    name: 'dnd_get',
-    description: '查看当前免打扰状态：截止时间、屏蔽了哪些来源、原因；无则提示"当前无免打扰"。',
-    parameters: {},
-    run: (tc) => applyDndGet(tc.context),
-  },
-]
+    {
+      name: 'dnd_clear',
+      description: '关闭免打扰：删除当前免打扰状态。',
+      parameters: {},
+      run: (tc) => applyDndClear(tc.context),
+    },
+    {
+      name: 'dnd_get',
+      description: '查看当前免打扰状态：截止时间、屏蔽了哪些来源、原因；无则提示"当前无免打扰"。',
+      parameters: {},
+      run: (tc) => applyDndGet(tc.context),
+    },
+  ]
+}
 
 /** Accept a bare YYYY-MM-DD or a full daily blob key; return the date or null. */
 function normalizeDailyDay(value: string): string | null {
@@ -574,7 +584,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
     ...BLOB_TOOLS,
     ...WORKSPACE_TOOLS,
     ...DIARY_TOOLS,
-    ...DND_TOOLS,
+    ...buildDndTools(tc.context),
     ...CHATLOG_TOOLS,
     SEARCH_TOOL,
     FETCH_TOOL,
@@ -584,7 +594,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
   // MCP tools: merged from the per-instance cache (warmed by `buildToolsAsync`
   // or a prior request). Each tool is namespaced `<server>_<name>` so it can
   // never shadow a handwritten tool. Never throws — a failed discovery simply
-  // leaves the 24 handwritten tools standing.
+  // leaves the handwritten tools standing.
   const usedNames = new Set(entries.map((entry) => entry.name))
   for (const def of buildMcpTools(cachedMcpClients())) {
     if (usedNames.has(def.name)) continue
@@ -620,8 +630,8 @@ export function buildTools(tc: ToolContext): ToolRegistry {
 
 /**
  * Async registry builder for production callers. Warms the MCP client cache
- * (best-effort — a failed discovery never throws, it just yields the 24
- * handwritten tools) and then delegates to the synchronous `buildTools`, which
+ * (best-effort — a failed discovery never throws, it just yields the handwritten
+ * tools) and then delegates to the synchronous `buildTools`, which
  * merges the cached MCP tools. Kept separate from `buildTools` so existing
  * synchronous callers (and the test suite) are untouched.
  */
