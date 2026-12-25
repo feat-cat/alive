@@ -298,6 +298,14 @@ export function isImageUserMessage(message: StoreMessage): boolean {
   return (message.metadata as { kind?: unknown } | undefined)?.kind === IMAGE_USER_KIND
 }
 
+/** Store marker for a chat user message that originally carried files. */
+export const FILE_USER_KIND = 'file-user'
+
+/** True when a store row was written as a file-bearing chat user message. */
+export function isFileUserMessage(message: StoreMessage): boolean {
+  return (message.metadata as { kind?: unknown } | undefined)?.kind === FILE_USER_KIND
+}
+
 /** Try to restore a stored content-array JSON string back into parts. */
 export function parseStoredContentArray(raw: string): LlmContentPart[] | null {
   const trimmed = raw.trim()

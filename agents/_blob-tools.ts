@@ -101,6 +101,50 @@ export async function writeBlobText(context: MakersContext, conversationId: stri
   await store.set(scopedBlobKey(conversationId, key), content)
 }
 
+/**
+ * Write raw bytes (binary-safe) to a conversation-scoped blob key. Unlike
+ * `writeBlobText`, the payload is stored as bytes so binary files (zip, pdf,
+ * images, etc.) survive intact — a later `blob_to_sandbox` can re-emit them
+ * byte-for-byte rather than through a lossy UTF-8 decode.
+ */
+export async function writeBlobBytes(context: MakersContext, conversationId: string, key: string, bytes: Uint8Array): Promise<void> {
+  const store = await getBlobStore()
+  // Hand the store the underlying ArrayBuffer (the SDK accepts ArrayBuffer; a
+  // typed-array view is not part of its `set` union). A fresh copy guarantees
+  // the buffer holds exactly the payload bytes regardless of the view's offset.
+  const buffer = new Uint8Array(bytes).buffer as ArrayBuffer
+  await store.set(scopedBlobKey(conversationId, key), buffer)
+}
+
+/** Result of decoding a `data:<mime>;base64,...` URL. */
+export interface DecodedDataUrl {
+  mime: string
+  bytes: Uint8Array
+}
+
+/**
+ * Decode a `data:` URL into its MIME type + raw bytes. Returns null for any
+ * URL that is not a local base64 data URL (remote http(s) links are rejected —
+ * SSRF / cost transfer), has no comma separator, or whose base64 payload cannot
+ * be decoded. Runs in the EdgeOne Workers runtime via `atob`.
+ */
+export function decodeDataUrl(dataUrl: string): DecodedDataUrl | null {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) return null
+  const header = dataUrl.slice(0, comma)
+  if (!header.startsWith('data:') || !/;base64$/i.test(header)) return null
+  const mime = header.slice(5).replace(/;base64$/i, '').trim() || 'application/octet-stream'
+  const b64 = dataUrl.slice(comma + 1)
+  try {
+    const binary = atob(b64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+    return { mime, bytes }
+  } catch {
+    return null
+  }
+}
+
 export async function deleteBlobKey(context: MakersContext, conversationId: string, key: string): Promise<void> {
   const store = await getBlobStore()
   await store.delete(scopedBlobKey(conversationId, key))
@@ -321,8 +365,14 @@ export async function blobToSandboxTool(context: MakersContext, conversationId: 
       ? args.sandbox_path.trim()
       : key
     if (!key) return { content: 'blob_to_sandbox requires "key".', isError: true }
-    const text = await readBlobText(context, conversationId, key)
-    if (text === null) return { content: `Blob key '${key}' not found.`, isError: true }
+    const store = await getBlobStore()
+    const value = await store.get(scopedBlobKey(conversationId, key))
+    if (value === null || value === undefined) return { content: `Blob key '${key}' not found.`, isError: true }
+    // Binary blobs (user uploads stored as raw bytes) are decoded to UTF-8 text
+    // for the sandbox write — textual files (md/csv/code/log) survive intact and
+    // remain analyzable with workspace tools; opaque binaries come through as
+    // whatever UTF-8 decoding yields.
+    const text = textFromBlobValue(value)
     const normalized = normalizeBlobKey(sandboxPath)
     if (!normalized) return { content: `Invalid sandbox path '${sandboxPath}'.`, isError: true }
     const parent = normalized.split('/').slice(0, -1).join('/')

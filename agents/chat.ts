@@ -50,6 +50,7 @@ import {
   requireAuth,
   resolveConversationId,
   resolveMaxTools,
+  safeSegment,
   sseDone,
   sseEvent,
   type MakersContext,
@@ -80,6 +81,7 @@ import {
   ensureMemorySeed,
   enqueueMessage,
   getActiveTurn,
+  isFileUserMessage,
   isImageUserMessage,
   loadMessages,
   persistHistory,
@@ -89,6 +91,7 @@ import {
   type ActiveTurn,
 } from './_memory.ts'
 import { buildTools, buildToolsAsync, formatDeclinedContent } from './_tools.ts'
+import { decodeDataUrl, writeBlobBytes } from './_blob-tools.ts'
 import { isSourceBlocked, resolveRequestSource, sourceFromBody, type DndSource } from './_dnd.ts'
 import { runHeartbeat } from './heartbeat.ts'
 
@@ -122,6 +125,21 @@ const MAX_IMAGE_BYTES = 4 * 1024 * 1024
  * non-bitmap MIME types like `image/svg+xml` are rejected to match the media
  * helpers in `_blob-tools.ts`. */
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp);base64,/i
+
+/**
+ * Max files accepted per chat turn (server-side cap). Arbitrary files (md, pdf,
+ * zip, csv, binaries, …) are stored to the conversation-scoped blob and only
+ * their metadata reaches the model, so the per-turn cap is the same generous
+ * 3 as images.
+ */
+const MAX_FILES_PER_REQUEST = 3
+/** Max decoded size per uploaded file (4MB — same as the image limit; a base64
+ * string of ~5.6M chars). Kept in parity with `MAX_IMAGE_BYTES` so one upload
+ * policy applies to every carrier. */
+const MAX_FILE_BYTES = 4 * 1024 * 1024
+/** Conversation-scoped blob directory holding user uploads (under
+ * `projects/<convId>/` via `scopedBlobKey`). */
+const UPLOAD_DIR = 'uploads'
 
 /**
  * Chat-only system-prompt section: "someone is talking to you right now".
@@ -260,6 +278,13 @@ export interface ChatTurnOptions {
   message: string
   /** Base64 `data:` image URLs to send as OpenAI `image_url` content parts. */
   images?: string[]
+  /**
+   * Arbitrary files (non-image) to store into the conversation-scoped blob.
+   * Each entry is either a base64 `data:<mime>;base64,...` URL or an object
+   * `{ name?, type?, data: <data-url> }`. Files are persisted to the blob and
+   * only their metadata (blob key, mime, size, name) reaches the model.
+   */
+  files?: ChatFileInput[]
   conversationId?: string
   signal?: AbortSignal
   /**
@@ -268,6 +293,27 @@ export interface ChatTurnOptions {
    * the budget (or tests inject a tiny value to exercise the timeout path).
    */
   timeoutMs?: number
+}
+
+/**
+ * A single arbitrary-file upload accepted by `/chat`. The `data` field is a
+ * base64 `data:<mime>;base64,...` URL; `name` and `type` are optional hints the
+ * caller may supply (used for the stored filename and metadata).
+ */
+export type ChatFileInput =
+  | string
+  | { name?: string; type?: string; data: string }
+
+/** Persisted metadata for one uploaded file, surfaced to the model. */
+export interface UploadedFile {
+  /** Conversation-scoped blob key (relative, e.g. `uploads/<ts>-<name>`). */
+  key: string
+  /** Original filename (sanitized), or a generated fallback. */
+  name: string
+  /** MIME type from the data URL, or `application/octet-stream`. */
+  mime: string
+  /** Decoded byte size. */
+  size: number
 }
 
 export type ChatResult = {
@@ -291,18 +337,20 @@ export async function runChat(
   context: MakersContext,
   options: ChatTurnOptions,
 ): Promise<ChatResult> {
-  const { message, images: imagesOption = [], conversationId: conversationIdOption, signal, timeoutMs } = options
+  const { message, images: imagesOption = [], files: filesOption = [], conversationId: conversationIdOption, signal, timeoutMs } = options
   const images = validateImages(imagesOption.filter(isNonEmptyString))
+  const files = await validateAndStoreFiles(context, filesOption)
   const hasImages = images.length > 0
+  const hasFiles = files.length > 0
   const conversationId = conversationIdOption?.trim() || SELF_ID
-  if (!message.trim() && !hasImages) throw new Error('message is required and must not be empty.')
+  if (!message.trim() && !hasImages && !hasFiles) throw new Error('message is required and must not be empty.')
 
   const store = context.store
   if (!store) throw new Error('Store is not available in this context.')
 
   // Feature ① + ②: merge a resend/correction, or queue a mid-turn interrupt.
   // The store is only touched here when a real new turn should start.
-  const disposition = await handleIncomingUserMessage(context, conversationId, message, images)
+  const disposition = await handleIncomingUserMessage(context, conversationId, message, images, files)
   if (disposition.action === 'queued') {
     return { reply: '', conversationId, now: nowIso(), queued: true, message: QUEUED_MESSAGE }
   }
@@ -507,15 +555,16 @@ async function* chatStreamGenerator(
   context: MakersContext,
   options: ChatTurnOptions,
 ): AsyncGenerator<string> {
-  const { message, images: imagesOption = [], conversationId: conversationIdOption, signal, timeoutMs } = options
+  const { message, images: imagesOption = [], files: filesOption = [], conversationId: conversationIdOption, signal, timeoutMs } = options
   const images = validateImages(imagesOption.filter(isNonEmptyString))
+  const files = await validateAndStoreFiles(context, filesOption)
   const hasImages = images.length > 0
   const conversationId = conversationIdOption?.trim() || SELF_ID
-  if (!message.trim() && !hasImages) throw new Error('message is required and must not be empty.')
+  if (!message.trim() && !hasImages && files.length === 0) throw new Error('message is required and must not be empty.')
   if (!context.store) throw new Error('Store is not available in this context.')
 
   // Feature ① + ②: merge a resend/correction, or queue a mid-turn interrupt.
-  const disposition = await handleIncomingUserMessage(context, conversationId, message, images)
+  const disposition = await handleIncomingUserMessage(context, conversationId, message, images, files)
   if (disposition.action === 'queued') {
     yield sseEvent({ type: 'queued', content: QUEUED_MESSAGE })
     yield sseDone()
@@ -901,11 +950,12 @@ async function handleIncomingUserMessage(
   conversationId: string,
   message: string,
   images: string[],
+  files: UploadedFile[],
   mergeWindowMs: number = MESSAGE_MERGE_WINDOW_MS,
 ): Promise<IncomingUserDisposition> {
-  // Only a plain-text message can be a resend/correction; an image-bearing
-  // message is always a genuinely new turn (the image is its own payload).
-  if (images.length === 0) {
+  // Only a plain-text message can be a resend/correction; an image-bearing or
+  // file-bearing message is always a genuinely new turn (its payload is own).
+  if (images.length === 0 && files.length === 0) {
     const merge = await detectMergeWithLastUser(context, conversationId, message, mergeWindowMs)
     if (merge === 'replace') {
       await applyMergeReplace(context, conversationId, message)
@@ -924,7 +974,7 @@ async function handleIncomingUserMessage(
   if (active && (await enqueueMessage(context, conversationId, message))) {
     return { action: 'queued' }
   }
-  await persistUserMessage(context, conversationId, message, images)
+  await persistUserMessage(context, conversationId, message, images, files)
   return { action: 'turn' }
 }
 
@@ -932,24 +982,35 @@ async function handleIncomingUserMessage(
  * Persist the incoming chat turn as the history/archive user row. With images
  * the content is serialized to a JSON string (store is string-typed) and
  * tagged `metadata.kind:'image-user'` so `loadMessages` restores the content
- * array on later turns.
+ * array on later turns. With files the content is a text description of each
+ * upload and tagged `metadata.kind:'file-user'` (plus the file metadata) so
+ * `loadMessages` replays it as plain text for the model.
  */
 async function persistUserMessage(
   context: MakersContext,
   conversationId: string,
   message: string,
   images: string[],
+  files: UploadedFile[],
 ): Promise<void> {
-  const content = buildUserContent(message, images)
+  const content = buildUserContent(message, images, files)
   const storeContent = typeof content === 'string' ? content : JSON.stringify(content)
   const hasImages = images.length > 0
-  await persistHistory(
-    context,
-    conversationId,
-    'user',
-    storeContent,
-    hasImages ? { metadata: { kind: 'image-user', hasImage: true } } : undefined,
-  )
+  const hasFiles = files.length > 0
+  if (hasImages) {
+    await persistHistory(context, conversationId, 'user', storeContent, {
+      metadata: { kind: 'image-user', hasImage: true },
+    })
+    return
+  }
+  if (hasFiles) {
+    await persistHistory(context, conversationId, 'user', storeContent, {
+      kind: 'file-user',
+      metadata: { kind: 'file-user', files: files.map((f) => ({ key: f.key, name: f.name, mime: f.mime, size: f.size })) },
+    })
+    return
+  }
+  await persistHistory(context, conversationId, 'user', storeContent)
 }
 
 /**
@@ -965,7 +1026,7 @@ async function detectMergeWithLastUser(
   windowMs: number,
 ): Promise<'replace' | 'fragment' | null> {
   const last = await findLastUserMessage(context, conversationId)
-  if (!last || isImageUserMessage(last)) return null
+  if (!last || isImageUserMessage(last) || isFileUserMessage(last)) return null
   const ts = typeof last.createdAt === 'string' ? Date.parse(last.createdAt) : NaN
   if (!Number.isFinite(ts)) return null
   return detectMessageMerge(last.content, message, ts, Date.now(), windowMs)
@@ -1013,7 +1074,7 @@ async function applyMergeReplace(
   if (!last) {
     // No row to supersede (shouldn't happen after detection): fall back to a
     // normal persist so the message is never lost.
-    await persistUserMessage(context, conversationId, message, [])
+    await persistUserMessage(context, conversationId, message, [], [])
     return
   }
   await archiveChatlogBestEffort(context, {
@@ -1059,12 +1120,96 @@ async function archiveMergeFragment(
 }
 
 /** One OpenAI-ready content value for the incoming user turn. */
-function buildUserContent(message: string, images: string[]): LlmContent {
-  if (images.length === 0) return message
-  const parts: LlmContentPart[] = []
-  if (message.trim()) parts.push({ type: 'text', text: message })
-  for (const url of images) parts.push({ type: 'image_url', image_url: { url } })
-  return parts
+function buildUserContent(message: string, images: string[], files: UploadedFile[]): LlmContent {
+  if (images.length > 0) {
+    const parts: LlmContentPart[] = []
+    if (message.trim()) parts.push({ type: 'text', text: message })
+    for (const url of images) parts.push({ type: 'image_url', image_url: { url } })
+    return parts
+  }
+  if (files.length > 0) {
+    const lines = files.map((file) => formatFileReference(file))
+    const header = message.trim() ? message.trim() : '（用户发送了文件）'
+    return `${header}\n${lines.join('\n')}`
+  }
+  return message
+}
+
+/** One model-visible line describing a stored user upload. */
+function formatFileReference(file: UploadedFile): string {
+  return `用户发送了文件「${file.name}」（类型 ${file.mime}，${file.size} 字节），已存入 blob key \`${file.key}\`。可用 blob_read 读取文本内容，或用 blob_to_sandbox 复制到工作区后以 workspace_run_command 分析。`
+}
+
+/**
+ * Validate and persist a `files` payload into the conversation-scoped blob.
+ * Each entry (a data URL string or `{ name?, type?, data }`) is decoded, size
+ * checked against `MAX_FILE_BYTES`, capped at `MAX_FILES_PER_REQUEST` per turn,
+ * and written to `uploads/<timestamp>-<safeName>` under the conversation scope.
+ * Returns the uploaded metadata for the caller to embed in the message.
+ *
+ * Validation failures throw a clear, user-facing error so no malformed or
+ * oversized upload reaches the blob. Stored blob keys are conversation-scoped
+ * (never `memory/`, never `_internal/`) — the AI reaches them via the existing
+ * `blob_read` / `blob_to_sandbox` tools.
+ */
+async function validateAndStoreFiles(context: MakersContext, files: ChatFileInput[]): Promise<UploadedFile[]> {
+  if (files.length === 0) return []
+  if (files.length > MAX_FILES_PER_REQUEST) {
+    throw new Error(`一次最多发送 ${MAX_FILES_PER_REQUEST} 个文件（收到 ${files.length} 个）`)
+  }
+  const conversationId = resolveConversationId(context, SELF_ID)
+  const uploaded: UploadedFile[] = []
+  for (const input of files) {
+    let data: string
+    let name: string
+    let mimeHint: string
+    if (typeof input === 'string') {
+      data = input
+      name = ''
+      mimeHint = ''
+    } else {
+      data = input.data
+      name = typeof input.name === 'string' ? input.name.trim() : ''
+      mimeHint = typeof input.type === 'string' ? input.type.trim() : ''
+    }
+    if (!data || typeof data !== 'string' || !data.trim()) throw new Error('每个文件都必须带 data:<mime>;base64 数据')
+    const decoded = decodeDataUrl(data.trim())
+    if (decoded === null) {
+      throw new Error('文件必须是 data:<mime>;base64 数据（不支持远程 URL）')
+    }
+    if (decoded.bytes.length > MAX_FILE_BYTES) {
+      throw new Error(`单个文件不能超过 4MB`)
+    }
+    const mime = mimeHint || decoded.mime
+    const safeName = sanitizeFileName(name || `${mimeExtension(mime) ?? 'file'}`)
+    const key = `${UPLOAD_DIR}/${Date.now()}-${safeName}`
+    await writeBlobBytes(context, conversationId, key, decoded.bytes)
+    uploaded.push({ key, name: safeName, mime, size: decoded.bytes.length })
+  }
+  return uploaded
+}
+
+/** Strip characters unsafe for a blob-key filename segment. */
+function sanitizeFileName(name: string): string {
+  const clean = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80).trim()
+  return clean.length > 0 ? clean : 'file'
+}
+
+/** A short extension (with dot) for an unrecognized MIME, or null. */
+function mimeExtension(mime: string): string | null {
+  const map: Record<string, string> = {
+    'text/markdown': '.md',
+    'text/plain': '.txt',
+    'text/csv': '.csv',
+    'text/html': '.html',
+    'text/xml': '.xml',
+    'application/json': '.json',
+    'application/pdf': '.pdf',
+    'application/zip': '.zip',
+    'application/javascript': '.js',
+    'application/typescript': '.ts',
+  }
+  return map[mime.toLowerCase()] ?? null
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -1079,7 +1224,8 @@ export async function onRequest(context: any): Promise<Response> {
   try {
     const message = messageValue(ctx)
     const images = validateImages(imagesValue(ctx))
-    if (!message.trim() && images.length === 0) throw new Error('message is required and must not be empty.')
+    const fileInputs = filesValue(ctx)
+    if (!message.trim() && images.length === 0 && fileInputs.length === 0) throw new Error('message is required and must not be empty.')
     const conversationId = resolveConversationId(ctx, SELF_ID)
     // DND gate (plan B — ONLY the body `source` field decides): a blocked
     // source (user/heartbeat/timer) is persisted into context but NOT answered
@@ -1091,7 +1237,8 @@ export async function onRequest(context: any): Promise<Response> {
     // the endpoints). `timer`/`heartbeat` map as-is, everything else is `user`.
     const source = resolveRequestSource(ctx, ctx.request?.body)
     if (await isSourceBlocked(ctx, source)) {
-      await persistBlockedMessage(ctx, conversationId, message, images, source)
+      const blockedFiles = await validateAndStoreFiles(ctx, fileInputs)
+      await persistBlockedMessage(ctx, conversationId, message, images, blockedFiles, source)
       return jsonOk({ dnd: 'blocked', source })
     }
     // Heartbeat source: the periodic wake-up now rides the unified /chat
@@ -1113,11 +1260,11 @@ export async function onRequest(context: any): Promise<Response> {
       })
     }
     if (wantsJson(ctx)) {
-      const result = await runChat(ctx, { message, images, conversationId, signal })
+      const result = await runChat(ctx, { message, images, files: fileInputs, conversationId, signal })
       return jsonOk(result)
     }
     return createSSEResponse(
-      (sseSignal) => chatStreamGenerator(ctx, { message, images, conversationId, signal: sseSignal }),
+      (sseSignal) => chatStreamGenerator(ctx, { message, images, files: fileInputs, conversationId, signal: sseSignal }),
       signal,
     )
   } catch (error) {
@@ -1144,21 +1291,26 @@ async function persistBlockedMessage(
   conversationId: string,
   message: string,
   images: string[],
+  files: UploadedFile[],
   source: DndSource,
 ): Promise<void> {
-  const content = buildUserContent(message, images)
+  const content = buildUserContent(message, images, files)
   const storeContent = typeof content === 'string' ? content : JSON.stringify(content)
   const hasImages = images.length > 0
-  await persistHistory(
-    context,
-    conversationId,
-    'user',
-    storeContent,
-    {
-      kind: 'dnd-blocked',
-      metadata: { kind: 'dnd-blocked', source, dndBlocked: true, ...(hasImages ? { hasImage: true } : {}) },
-    },
-  )
+  const hasFiles = files.length > 0
+  const metadata: Record<string, unknown> = {
+    kind: 'dnd-blocked',
+    source,
+    dndBlocked: true,
+    ...(hasImages ? { hasImage: true } : {}),
+  }
+  if (hasFiles) {
+    metadata.files = files.map((f) => ({ key: f.key, name: f.name, mime: f.mime, size: f.size }))
+  }
+  await persistHistory(context, conversationId, 'user', storeContent, {
+    kind: 'dnd-blocked',
+    metadata,
+  })
 }
 
 function messageValue(context: MakersContext): string {
@@ -1174,6 +1326,29 @@ function imagesValue(context: MakersContext): string[] {
   const value = (body as Record<string, unknown>).images
   if (!Array.isArray(value)) return []
   return value.filter(isNonEmptyString)
+}
+
+function filesValue(context: MakersContext): ChatFileInput[] {
+  const body = context.request?.body
+  if (!body || typeof body !== 'object') return []
+  const value = (body as Record<string, unknown>).files
+  if (!Array.isArray(value)) return []
+  const files: ChatFileInput[] = []
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim()) {
+      files.push(item.trim())
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const record = item as Record<string, unknown>
+      if (typeof record.data === 'string' && record.data.trim()) {
+        files.push({
+          data: record.data.trim(),
+          name: typeof record.name === 'string' ? record.name.trim() : '',
+          type: typeof record.type === 'string' ? record.type.trim() : '',
+        })
+      }
+    }
+  }
+  return files
 }
 
 /**

@@ -1074,6 +1074,110 @@ describe('POST /chat', () => {
     assert.equal(store.messageLog.at(-1)?.content, '我看不了图')
   })
 
+  test('file upload stores arbitrary files to the conversation-scoped blob and replays their metadata', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify(llmTextResponse('我读一下你发的 markdown。')), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    // A plain-text markdown file plus a binary zip, both as data URLs.
+    const mdB64 = btoa('# Title\n\nHello body')
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        message: '帮我分析这个文件',
+        files: [
+          { name: 'notes.md', type: 'text/markdown', data: `data:text/markdown;base64,${mdB64}` },
+          { name: 'archive.zip', type: 'application/zip', data: 'data:application/zip;base64,UEsFBg==' },
+        ],
+        stream: false,
+      },
+    }))
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { ok: boolean; reply: string }
+    assert.equal(body.reply, '我读一下你发的 markdown。')
+
+    // Files are stored under the conversation-scoped uploads prefix (not memory/,
+    // not _internal/), and the bytes survive (base64-decoded).
+    const keys = [...blob.blobMap.keys()].filter((k) => k.startsWith(`projects/${SELF_ID}/uploads/`))
+    assert.equal(keys.length, 2, 'both uploads are persisted to the conversation-scoped blob')
+    const mdKey = keys.find((k) => k.endsWith('notes.md'))
+    assert.ok(mdKey, 'markdown file stored under uploads/...-notes.md')
+    assert.equal(blob.blobMap.get(mdKey as string), '# Title\n\nHello body', 'text file bytes are preserved')
+
+    // The user message is stored as kind:'file-user' with file metadata, and the
+    // model receives a readable text description referencing each blob key.
+    const userRow = store.messageLog.find((row) => row.role === 'user' && row.metadata?.kind === 'file-user')
+    assert.ok(userRow, 'file-user row is persisted')
+    const meta = userRow?.metadata as { files?: Array<{ key: string; name: string; mime: string; size: number }> }
+    assert.equal(meta.files?.length, 2)
+    assert.ok(meta.files?.some((f) => f.name === 'notes.md' && f.mime === 'text/markdown'))
+    assert.equal(typeof userRow?.content, 'string')
+
+    const last = (bodies[0]?.messages as Array<{ role: string; content: unknown }>).at(-1)
+    assert.equal(typeof last?.content, 'string')
+    assert.match(String(last?.content), /notes\.md/)
+    assert.match(String(last?.content), /blob key `uploads\//)
+  })
+
+  test('file upload accepts a bare data URL string and rejects oversized files', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mockGateway(llmTextResponse('ok'))
+    const ctx = makeContext({ store, env: gatewayEnv() as Env })
+
+    // Bare string data URL (no name/type object) is accepted.
+    const ok = await runChat(ctx, {
+      message: '处理这个',
+      files: ['data:text/plain;base64,aGVsbG8='],
+    })
+    assert.equal(ok.reply, 'ok')
+    const keys = [...blob.blobMap.keys()].filter((k) => k.startsWith(`projects/${SELF_ID}/uploads/`))
+    assert.equal(keys.length, 1)
+    assert.equal(blob.blobMap.get(keys[0] as string), 'hello')
+
+    // Over 4MB decoded is rejected before reaching the gateway.
+    await assert.rejects(
+      runChat(ctx, {
+        message: 'x',
+        files: [`data:application/octet-stream;base64,${'A'.repeat(5_600_000)}`],
+      }),
+      /4MB/,
+    )
+  })
+
+  test('file upload rejects a remote URL and caps the per-turn file count', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const ctx = makeContext({ store, env: gatewayEnv() as Env })
+
+    await assert.rejects(
+      runChat(ctx, {
+        message: 'x',
+        files: ['https://example.com/a.pdf'],
+      }),
+      /data:<mime>/,
+    )
+
+    await assert.rejects(
+      runChat(ctx, {
+        message: 'x',
+        files: ['data:text/plain;base64,QQ==', 'data:text/plain;base64,Qg==', 'data:text/plain;base64,Qw==', 'data:text/plain;base64,RA=='],
+      }),
+      /最多发送 3 个文件/,
+    )
+  })
+
   test('a non-image 400 is NOT retried and surfaces as a JSON error', async () => {
     const store = makeMockStore()
     let calls = 0
