@@ -171,6 +171,23 @@ export interface StoreState {
   delete(key: string, conversationId?: string): Promise<void>
 }
 
+/**
+ * A blob file the agent chose to deliver to the user via `send_file_to_user`.
+ * Carried back from the tool run to the /chat response, where it becomes a
+ * `file` SSE event (streaming) or a `files` JSON field (heartbeat / ?stream=false)
+ * with a `/file?key=…` download URL the frontend can use.
+ */
+export interface DeliverFile {
+  /** Conversation-scoped relative blob key (e.g. `uploads/…` / `screenshots/…`). */
+  key: string
+  /** User-facing filename (usually the key's basename, sanitized). */
+  name: string
+  /** MIME type (from the blob key's extension when no stored contentType). */
+  mime: string
+  /** Decoded byte size. */
+  size: number
+}
+
 export interface StoreMessage {
   /** Platform message id (`msg_xxx`); present on rows read back from the real store. */
   messageId?: string

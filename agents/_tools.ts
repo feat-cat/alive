@@ -11,6 +11,7 @@
  */
 import {
   MAX_IMAGE_BYTES,
+  type DeliverFile,
   type MakersContext,
 } from './_shared.ts'
 import type { LlmToolDef, ToolRunner } from './_llm.ts'
@@ -25,6 +26,7 @@ import {
   bytesToBase64,
   clampDataUrlToMaxBytes,
   imageMimeFromKey,
+  sendFileToUserTool,
 } from './_blob-tools.ts'
 import {
   ensureWorkspace,
@@ -87,6 +89,14 @@ export interface ToolResult {
   declined?: boolean
   declineReason?: string
   media?: { type: 'image_url'; image_url: { url: string } }[]
+  /**
+   * Optional "deliver this blob file to the user" intent set ONLY by
+   * `send_file_to_user`. The /chat response accumulates every deliverFile across
+   * the turn and surfaces them as a `file` SSE event (streaming) or a `files`
+   * JSON field (heartbeat / ?stream=false). The tool run only "registers" the
+   * intent — the actual download is served later via /file?key=….
+   */
+  deliverFile?: DeliverFile
 }
 
 /** One registry entry: `run` returns a `ToolResult` (decline-aware). */
@@ -610,6 +620,25 @@ const DOWNLOAD_TOOL: ToolEntry = {
 }
 
 /**
+ * `send_file_to_user`: the agent's explicit "give this blob file to the user"
+ * exit. The tool run only REGISTERS the deliver intent (reads the blob key's
+ * metadata, returns it via `ToolResult.deliverFile`); the actual download is
+ * served at the end of the /chat turn through the `/file?key=…` endpoint, which
+ * the frontend hits with the download URL. The file must be a conversation-scoped
+ * blob (never `memory/`, never `_internal/`) so private memory cannot leak out.
+ */
+const SEND_FILE_TO_USER_TOOL: ToolEntry = {
+  name: 'send_file_to_user',
+  description:
+    '把某个 blob 文件（blob key）发给用户：在 /chat 响应末尾附上一个下载地址，前端可据此下载/直接显示（图片可内联查看）。只登记发送意图，真正下发由本轮响应完成。key 必填；description 是可选的给用户的一句话说明。不能发送 memory/ 与 _internal/ 下的隐私内容。',
+  parameters: {
+    key: stringSchema('要发给用户的 blob key'),
+    description: optionalString('可选，给用户的一句话说明'),
+  },
+  run: (tc, args) => sendFileToUserTool(tc.context, tc.conversationId, args),
+}
+
+/**
  * `decline_response`: the model's explicit "I choose not to answer" exit. The
  * tool returns `declined: true` so the LLM loop ends the turn immediately with
  * no assistant text, persists a `kind:'declined'` history row, and (in chat)
@@ -647,6 +676,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
     SEARCH_TOOL,
     FETCH_TOOL,
     DOWNLOAD_TOOL,
+    SEND_FILE_TO_USER_TOOL,
     DECLINE_TOOL,
   ]
   // MCP tools: merged from the per-instance cache (warmed by `buildToolsAsync`

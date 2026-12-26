@@ -1,6 +1,6 @@
 # 文件详解
 
-> 本文档按仓库当前实际结构编写，说明每个文件/目录的作用；`agents/` 下以 `_` 开头的文件均为内部模块，只有 `chat.ts`、`history.ts`、`stop.ts` 是可路由的端点。
+> 本文档按仓库当前实际结构编写，说明每个文件/目录的作用；`agents/` 下以 `_` 开头的文件均为内部模块，只有 `chat.ts`、`file.ts`、`history.ts`、`stop.ts` 是可路由的端点。
 
 ## 顶层
 
@@ -32,7 +32,7 @@
 | `_workspace-tools.ts` | 沙箱 workspace 工具。`ensureWorkspace`（建目录 + 从 Blob 镜像恢复）、`restoreWorkspaceFromBlob` / `snapshotWorkspaceToBlob`（回合结束快照含命令产物回 Blob，忽略 .git/node_modules/dist 等）、`listWorkspaceFiles`（find 命令，最多 400 项）、`readWorkspaceFile`（256KB 预览上限）、`writeWorkspaceFile`（写入即镜像）、`editWorkspaceFiles`（apply_patch + 镜像）、`runWorkspaceCommand`（1-300s，默认 60s，受回合预算 clamp）。 |
 | `_apply-patch.ts` | 纯逻辑的 apply_patch（OpenAI "Begin Patch" 信封）解析与应用：`*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` / `@@ 变更上下文`。文件系统访问经注入的 `PatchFs` 适配器（Blob 或 sandbox 后端）。模糊匹配取首个命中。 |
 | `_web.ts` | web 工具执行器。`web_search`：AnySearch `/v1/search`（匿名、无 key），参数校验严格（`time_range` 与 `start_date`/`end_date` 互斥）；`web_fetch`：EdgeOne 原生 fetch + 本地剥 HTML，1-5 个 URL、每页 ≤8000 字符，失败逐条标注；`web_download`：下载 http(s) 文件入 Blob（≤25MB）。全部带 SSRF 防护（`isPrivateUrl` 拒绝私网/回环/元数据地址，重定向手动跟随并逐跳校验，最多 3 跳）、30s 超时、瞬态重试（最多 2 次）。永不抛异常——失败一律 `{ isError: true }`。 |
-| `_tools.ts` | 统一工具注册表 `buildTools` / `buildToolsAsync`：29 个内置工具（blob×7 + workspace×5 + browser×5 + diary×3 + chatlog×2 + dnd×3 + web×3 + decline×1），然后合并缓存中的 MCP 工具（`<server>_<tool>` 命名，绝不遮蔽内置）。`decline_response` 返回 `declined: true` 结束回合。workspace_* 调用触发 `onWorkspaceTool` 回调（失败路径也能知道沙箱被碰过）。 |
+| `_tools.ts` | 统一工具注册表 `buildTools` / `buildToolsAsync`：30 个内置工具（blob×7 + workspace×5 + browser×5 + diary×3 + chatlog×2 + dnd×3 + web×3 + send_file_to_user×1 + decline×1），然后合并缓存中的 MCP 工具（`<server>_<tool>` 命名，绝不遮蔽内置）。`decline_response` 返回 `declined: true` 结束回合；`send_file_to_user` 返回 `deliverFile` 让 /chat 在回合末尾把 blob 文件下发给用户。workspace_* 调用触发 `onWorkspaceTool` 回调（失败路径也能知道沙箱被碰过）。 |
 | `_dnd.ts` | 免打扰：`dnd_set` / `dnd_clear` / `dnd_get` 逻辑，状态在 `_internal/dnd.json`。来源判定只读请求体 `source`（`timer`/`heartbeat` 映射，其余 `user`）。窗口最长 12 小时。 |
 | `_mcp.ts` | MCP Streamable HTTP 客户端。`parseMcpServers`（`ALIVE_MCP_SERVERS`：逗号分隔、可选 `name:` 前缀与 `#token`、只收 https）、`connectMcpServer`（initialize → notifications/initialized → tools/list）、`discoverMcpClients`（best-effort，实例级缓存 + in-flight 去重）、`buildMcpTools`（`<name>_<tool>` 注入）。 |
 | `_internal.ts` | 系统保留区 `_internal/` 的读写入口：`readInternalText` / `writeInternalText` / `deleteInternalKey`（绕过 AI 工具层的 `scopedBlobKey` 检查）。 |
@@ -43,7 +43,8 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `chat.ts` | **POST /chat，唯一主入口**。`onRequest`：`requireAuth` 鉴权 → 校验 message/images → 解析 `source`（`resolveRequestSource`）→ DND 门禁（被屏蔽则落 `dnd-blocked` 并返回 200 确认）→ `source=heartbeat` 走 `runHeartbeat`（完整心跳回合）→ 其余走对话（默认 SSE 流式 `chatStreamGenerator`，`?stream=false` / `{stream:false}` 退回 JSON `runChat`）。对话 mode system = `PERSONA_HEAD` + `CHAT_MODE`。`CHAT_MAX_TURNS=32`、`CHAT_TURN_TIMEOUT_MS=120s`、`MAX_IMAGES_PER_REQUEST=3`。消息合并（改错重发/补字合并）与插话队列（AI 回合中插话入队，下一轮并入）。SSE 事件：`ai_response`（打字机）、`reasoning_delta`（思考）、`tool_call` / `tool_result`、`declined`、`queued`、`error_message`，以 `data: [DONE]` 结束。视觉降级：网关 400 且文本含 image/vision/multimodal 时自动重试一次、剥掉所有图片。 |
+| `chat.ts` | **POST /chat，唯一主入口**。`onRequest`：`requireAuth` 鉴权 → 校验 message/images → 解析 `source`（`resolveRequestSource`）→ DND 门禁（被屏蔽则落 `dnd-blocked` 并返回 200 确认）→ `source=heartbeat` 走 `runHeartbeat`（完整心跳回合）→ 其余走对话（默认 SSE 流式 `chatStreamGenerator`，`?stream=false` / `{stream:false}` 退回 JSON `runChat`）。对话 mode system = `PERSONA_HEAD` + `CHAT_MODE`。`CHAT_MAX_TURNS=32`、`CHAT_TURN_TIMEOUT_MS=120s`、`MAX_IMAGES_PER_REQUEST=3`。消息合并（改错重发/补字合并）与插话队列（AI 回合中插话入队，下一轮并入）。SSE 事件：`ai_response`（打字机）、`reasoning_delta`（思考）、`tool_call` / `tool_result`、`declined`、`queued`、`file`（AI 调用 `send_file_to_user` 后，带 key/name/mime/size/url 供前端下载）、`error_message`，以 `data: [DONE]` 结束。视觉降级：网关 400 且文本含 image/vision/multimodal 时自动重试一次、剥掉所有图片。 |
+| `file.ts` | **GET /file**。下载 AI 通过 `send_file_to_user` 决定发给用户的 blob 文件：`?key=<blobKey>` → `requireAuth` 鉴权 → 校验 key（拒绝 `memory/` 与 `_internal/`，防隐私外泄）→ 从 Blob 读字节 → 返回文件内容（`Content-Type` 用 key 推导的 mime，`Content-Disposition` 对图片用 `inline` 直接显示、其余 `attachment` 下载）。key 缺失/非法 → 400，文件不存在 → 404。 |
 | `history.ts` | **GET /history**。读 Blob chatlog JSONL 归档（不是 store），返回 `{ ok, messages, conversationId, days, count }`。参数：`conversation_id`（默认 eo-self）、`days`（默认 30，1-90）、`keyword`（对 content + reasoningContent 大小写不敏感）、`limit`（默认 200，1-1000）、`include=all`（默认隐藏 kind=heartbeat / kind=summary）。`requireAuth` 鉴权。 |
 | `stop.ts` | **POST /stop**。中止某会话的活跃运行：委托平台 `context.utils.abortActiveRun(conversationId)`，返回 `{ ok, conversation_id, aborted }`。body 需 `conversation_id`。`requireAuth` 鉴权。为未来 Matrix 接入预留。 |
 | `heartbeat.ts` | **内部模块（无独立 HTTP 端点）**。`runHeartbeat` 是被 `/chat` 在 `source=heartbeat` 时调用的完整心跳回合：`maybeCompact` → `hasPendingUserMessage`（决定 replyMode）→ 追加 `[system: heartbeat]` 触发消息 → 读/种 MEMORY.md → `buildPersona` → `loadMessages(stripImages:true)` → 有界 LLM 循环（`HEARTBEAT_MAX_TURNS=16`、`PLAY_TURN_TIMEOUT_MS=100s`、temperature 0.8、maxTokens 800、`drainQueue`）→ 记录工具调用 → 快照 workspace（若碰过）→ 更新 lastActivityAt → 写 assistant 日志 + 日记。decline 出口只落 `kind:'declined'` 行。 |

@@ -13,6 +13,7 @@ import {
   BLOB_STORE_NAME,
   MAX_IMAGE_BYTES,
   safeSegment,
+  type DeliverFile,
   type MakersContext,
 } from './_shared.ts'
 import { applyPatch, type PatchFs } from './_apply-patch.ts'
@@ -411,4 +412,87 @@ export function textFromSandboxRead(value: unknown): string {
     return (value as { content: string }).content
   }
   return String(value ?? '')
+}
+
+/* ------------------------------------------------------------------ */
+/* send_file_to_user (deliver a blob file to the user)                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Default MIME for a blob key whose extension maps to nothing known. Matches
+ * the generic upload fallback so a binary key without a recognizable type is
+ * served as an opaque octet-stream rather than guessed wrong.
+ */
+const UNKNOWN_FILE_MIME = 'application/octet-stream'
+
+/** True when a blob key must never be delivered to the user (privacy). */
+function isUndeliverableKey(key: string): boolean {
+  return key.startsWith('memory/') || key.startsWith(INTERNAL_KEY_PREFIX)
+}
+
+/** Basename of a blob key (last path segment), or a safe fallback. */
+export function fileNameFromKey(key: string): string {
+  const base = key.trim().split(/[\\/]/).pop() ?? ''
+  return base.length > 0 ? base : 'file'
+}
+
+/**
+ * Derive a download MIME for a blob key: image keys (png/jpg/jpeg/gif/webp) map
+ * to their image MIME so the browser can inline-display them; everything else
+ * degrades to `application/octet-stream` (the browser downloads it).
+ */
+export function downloadMimeFromKey(key: string): string {
+  return imageMimeFromKey(key) ?? UNKNOWN_FILE_MIME
+}
+
+/**
+ * Read a blob key's raw bytes + decoded size. Returns null when the key is
+ * missing. Used by `send_file_to_user` (to size a deliver) and the /file
+ * endpoint (to serve the bytes). Never throws for a missing key.
+ */
+export async function readBlobBytes(
+  context: MakersContext,
+  conversationId: string,
+  key: string,
+): Promise<{ bytes: Uint8Array; size: number } | null> {
+  const store = await getBlobStore()
+  const value = await store.get(scopedBlobKey(conversationId, key))
+  if (value === null || value === undefined) return null
+  let bytes: Uint8Array
+  if (value instanceof Uint8Array) bytes = value
+  else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value)
+  else if (typeof value === 'string') bytes = new TextEncoder().encode(value)
+  else return null
+  return { bytes, size: bytes.byteLength }
+}
+
+/**
+ * Prepare a `send_file_to_user` deliver payload from a blob key. Validates the
+ * key (safe + not memory/ + not _internal/), confirms the blob exists, and
+ * derives the name/mime/size the /chat response will surface. Returns an
+ * `{ isError }`-shaped result on any problem so the tool never throws.
+ */
+export async function sendFileToUserTool(
+  context: MakersContext,
+  conversationId: string,
+  args: Record<string, unknown>,
+): Promise<{ content: string; isError?: boolean; deliverFile?: DeliverFile }> {
+  const key = typeof args.key === 'string' ? args.key.trim() : ''
+  if (!key) return { content: 'send_file_to_user requires "key".', isError: true }
+  const normalized = normalizeBlobKey(key)
+  if (!normalized) return { content: `Invalid blob key: '${key}'.`, isError: true }
+  if (isUndeliverableKey(normalized)) {
+    return { content: `No permission to deliver key '${key}' to the user.`, isError: true }
+  }
+  const read = await readBlobBytes(context, conversationId, normalized)
+  if (read === null) return { content: `Blob key '${key}' not found.`, isError: true }
+  return {
+    content: `已准备发送文件「${fileNameFromKey(normalized)}」给用户。`,
+    deliverFile: {
+      key: normalized,
+      name: fileNameFromKey(normalized),
+      mime: downloadMimeFromKey(normalized),
+      size: read.size,
+    },
+  }
 }

@@ -30,6 +30,7 @@ import {
   nowIso,
   resolveMaxTools,
   resolveTurnTimeoutMs,
+  type DeliverFile,
   type MakersContext,
 } from './_shared.ts'
 import { type ChatResult } from './_llm.ts'
@@ -72,6 +73,12 @@ export interface HeartbeatResult {
   touchedSandbox: boolean
   savedFiles: number
   now: string
+  /**
+   * Blob files the agent chose to deliver to the user this turn (via
+   * `send_file_to_user`), in call order. The /chat heartbeat JSON response
+   * surfaces them here with their `/file?key=…` download URL.
+   */
+  files?: DeliverFile[]
 }
 
 /** Human "X 分钟/小时前" description for a persisted timestamp. */
@@ -326,6 +333,7 @@ export async function runHeartbeat(
       touchedSandbox,
       savedFiles,
       now: nowIso(),
+      files: result.files,
     }
   }
 
@@ -345,6 +353,7 @@ export async function runHeartbeat(
     touchedSandbox,
     savedFiles,
     now: nowIso(),
+    files: result.files,
   }
 }
 

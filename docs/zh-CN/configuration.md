@@ -66,7 +66,7 @@ edgeone makers env set ALIVE_AUTH_TOKEN <你的token>
 edgeone makers deploy
 ```
 
-- 设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`（精确、大小写敏感）。
+- 设置后 `/chat`、`/file`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`（精确、大小写敏感）。
 - **公开部署必设**。不设的话：任何人能读完整归档（含 DeepSeek 思考——agent 的私有内心独白）；任何人能 POST `{ "source": "heartbeat" }` 触发付费 LLM 回合、`{ "source": "timer" }` 绕过免打扰。所有入口都在 `/chat` 后面，`requireAuth` 统一拦截。
 
 ## 5. MCP 接入

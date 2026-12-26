@@ -25,7 +25,7 @@ EdgeOne Makers Functions（按需启动，无长驻进程）
 
 heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段区分**，而是靠**触发文本内容**：`runHeartbeat` 在追加触发消息前先检查 `hasPendingUserMessage`（最近一条非结构性的 store 行是否是真实的 user 消息），若有人还没被回复，触发消息开头换成 `HEARTBEAT_REPLY_USER`（"现在就回他"），系统提示词仍然只有 `HEARTBEAT_SYSTEM`——两个模式共享同一条心跳主线。
 
-当前可路由的入口是 `/chat`、`/history`、`/stop`。
+当前可路由的入口是 `/chat`、`/file`、`/history`、`/stop`。
 
 ## system 提示词组成
 
@@ -95,7 +95,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 - **接入流程**：`initialize`（捕获 `Mcp-Session-Id`）→ `notifications/initialized`（fire-and-forget，失败忽略）→ `tools/list`。每次请求 15s 超时（`MCP_DEFAULT_TIMEOUT_MS`）。客户端按实例缓存（`mcpClientCache`），同一实例内不重复握手；并发发现同一 URL 时去重（`mcpInFlight`）。
 - **工具注入**：每台服务器的每个工具命名为 `<name>_<tool>`（如 `sched_timer_create`），**不可能遮蔽内置工具**；即使某服务器恰好也叫 `web_search`，它也只变成 `<server>_web_search`。`tools/call` 失败以 `{ content, isError: true }` 返回，从不抛出。工具结果截断到 `MCP_TOOL_RESULT_MAX=4000` 字符。
 
-内置工具表当前有 **29 个**（`_tools.ts` 的 `buildTools`）：
+内置工具表当前有 **30 个**（`_tools.ts` 的 `buildTools`）：
 
 - **blob（7 个）**：`blob_read` / `blob_write` / `blob_edit` / `blob_list` / `blob_delete` / `blob_to_sandbox` / `blob_from_sandbox`——强一致 Blob 持久化。`blob_read` 与 `workspace_read` 支持 `asMedia:true` 把图片类 key（png/jpg/jpeg/gif/webp 扩展名，≤4MB）作为 OpenAI 多模态 `image_url` 内容返回，让模型能"看图"。
 - **workspace（5 个）**：`workspace_list` / `workspace_read` / `workspace_write` / `workspace_edit` / `workspace_run_command`——沙箱 workspace 工具，写入即镜像 Blob（`projects/<conversation>/workspace/…`），回合结束若动用过则 `snapshotWorkspaceToBlob` 把含命令产物的全部文件快照回 Blob。**只有调用这些工具才开 sandbox**。
@@ -105,6 +105,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 - **dnd（3 个）**：`dnd_set` / `dnd_clear` / `dnd_get`。
 - **web（3 个）**：`web_search`（AnySearch 匿名搜索）/ `web_fetch`（EdgeOne 原生 fetch + 本地剥 HTML）/ `web_download`（下载文件入 Blob，≤25MB）。
 - **decline（1 个）**：`decline_response`——模型的显式"选择不回应"出口，调用后本轮立即结束、不产文字，落一条 `kind:'declined'` 上下文行。
+- **send_file_to_user（1 个）**：`send_file_to_user`——模型的"把这个 blob 文件发给用户"出口：校验 blob key（拒绝 `memory/` 与 `_internal/`）、确认 blob 存在，返回 `deliverFile` 意图（key/name/mime/size）。/chat 回合据此在末尾把它作为 `file` SSE 事件（流式）或 `files` JSON 字段（heartbeat / ?stream=false）带上下载地址 `/file?key=…`，前端据此下载（图片内联直接显示）。
 
 `_internal/` 区对 AI 隐藏：`scopedBlobKey` 对 `_internal/` 抛"无权限"，`blob_list` 永不列出（哪怕明确请求 `_internal/` 前缀），只有系统代码经 `_internal.ts` 的 helper 访问。`_internal/` 下当前存放：DND 状态、turn-active 标记（`_internal/turn-active-<conv>.json`）、插话队列（`_internal/queue-<conv>.json`）。
 
@@ -125,5 +126,6 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 | 端点 | 方法 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | `/chat` | POST | `ALIVE_AUTH_TOKEN` 设置时需 Bearer | 唯一主入口。`source=heartbeat` → 心跳主线；`source=timer` → 定时消息；其余 → 对话主线（默认 SSE，`?stream=false` / `{stream:false}` 退回 JSON）。支持 `images[]` 图片输入（base64 `data:` URL，≤3 张、单张 ≤4MB，仅 png/jpg/jpeg/gif/webp）。 |
+| `/file` | GET | 同上 | 下载 AI 经 `send_file_to_user` 下发给用户的 blob 文件（`?key=<blobKey>`）；拒绝 `memory/`/`_internal/` key，blob 缺失返回 404，图片内联显示。 |
 | `/history` | GET | 同上 | 读完整 chatlog 归档。 |
 | `/stop` | POST | 同上 | 中止某会话的活跃运行（委托平台 `abortActiveRun`）。 |

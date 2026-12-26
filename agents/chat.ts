@@ -54,6 +54,7 @@ import {
   safeSegment,
   sseDone,
   sseEvent,
+  type DeliverFile,
   type MakersContext,
   type StoreMessage,
 } from './_shared.ts'
@@ -337,6 +338,12 @@ export type ChatResult = {
    * an error); absent/true otherwise. Mirrors the SSE `declined` event.
    */
   replied?: boolean
+  /**
+   * Blob files the agent chose to deliver to the user this turn (via
+   * `send_file_to_user`), in call order. The non-streaming /chat response
+   * surfaces them here with their `/file?key=…` download URL.
+   */
+  files?: DeliverFile[]
 }
 
 export async function runChat(
@@ -429,7 +436,7 @@ export async function runChat(
         kind: 'declined',
         metadata: { kind: 'declined' },
       })
-      return { reply: '', conversationId, now: nowIso(), declined: true, replied: false }
+      return { reply: '', conversationId, now: nowIso(), declined: true, replied: false, files: result.files }
     }
 
     // Persist the per-round timeline into the chatlog archive. Chat respects the
@@ -466,7 +473,7 @@ export async function runChat(
       turn: lastTurn,
     })
 
-    return { reply, conversationId, now: nowIso() }
+    return { reply, conversationId, now: nowIso(), files: result.files }
   } catch (error) {
     if (budget.expired()) throw chatTimeoutError()
     // A genuine LLM failure (retries exhausted, gateway 5xx, network) is
@@ -643,6 +650,24 @@ function abortError(): Error {
 }
 
 /**
+ * Emit a `file` SSE event per delivered blob file (in call order), just before
+ * [DONE]. Each carries the download URL (`/file?key=…`) the frontend hits to
+ * fetch / inline the file, plus the key/name/mime/size the deliver carried.
+ */
+function* emitDeliverFiles(files: DeliverFile[]): Generator<string> {
+  for (const file of files) {
+    yield sseEvent({
+      type: 'file',
+      key: file.key,
+      name: file.name,
+      mime: file.mime,
+      size: file.size,
+      url: `/file?key=${encodeURIComponent(file.key)}`,
+    })
+  }
+}
+
+/**
  * Drive ONE streaming LLM round: buffer `onDelta`/`onReasoning` frames into SSE
  * events as they decode (typewriter), and collect any model-requested tool
  * calls from the accumulated `tool_calls` deltas. The gateway stream runs in a
@@ -748,6 +773,9 @@ async function* streamChatTurn(
   // `ALIVE_MAX_TOOLS`). 0 disables tools: EMPTY_TOOLS (definitions: []) is used
   // for EVERY round so the model is a pure text responder.
   const maxTools = resolveMaxTools(context)
+  // Blob files the agent asked to deliver this turn (via send_file_to_user),
+  // in call order. Emitted as `file` SSE events just before [DONE].
+  const delivered: DeliverFile[] = []
 
   for (let turn = 1; turn <= CHAT_MAX_TURNS; turn += 1) {
     if (signal?.aborted) throw abortError()
@@ -789,6 +817,7 @@ async function* streamChatTurn(
         reasoningContent: reasoning.trim() || undefined,
         turn,
       })
+      yield* emitDeliverFiles(delivered)
       yield sseDone()
       return
     }
@@ -812,6 +841,7 @@ async function* streamChatTurn(
         isError: boolean
         declined?: boolean
         declineReason?: string
+        deliverFile?: DeliverFile
       } => ({
         content: error instanceof Error ? `Tool error: ${error.message}` : `Tool error: ${String(error)}`,
         isError: true,
@@ -827,6 +857,9 @@ async function* streamChatTurn(
         yield sseDone()
         return
       }
+      // send_file_to_user: register the deliver intent; the file is served via
+      // the `file` SSE events emitted just before [DONE] at the end of the turn.
+      if (result.deliverFile) delivered.push(result.deliverFile)
       const modelText = clampText(result.content, MODEL_TOOL_RESULT_MAX)
       roundToolResults.push({
         name: call.name,
@@ -878,6 +911,7 @@ async function* streamChatTurn(
     if (budgetExceeded) {
       const reply = replyParts.join('') || TOOL_ONLY_REPLY_NOTE
       await persistHistory(context, conversationId, 'assistant', reply, { turn })
+      yield* emitDeliverFiles(delivered)
       yield sseDone()
       return
     }
@@ -1288,6 +1322,7 @@ export async function onRequest(context: any): Promise<Response> {
         touchedSandbox: result.touchedSandbox,
         savedFiles: result.savedFiles,
         now: result.now,
+        files: result.files,
       })
     }
     if (wantsJson(ctx)) {

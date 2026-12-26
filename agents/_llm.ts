@@ -18,6 +18,7 @@ import {
   LLM_TIMEOUT_MS,
   resolveMaxTools,
   TOOL_RESULT_CONTEXT_BUDGET,
+  type DeliverFile,
   type MakersContext,
 } from './_shared.ts'
 import { prompt } from './_prompts.ts'
@@ -228,6 +229,8 @@ export interface ToolRunner {
     declineReason?: string
     /** Optional multimodal image parts (blob_read/workspace_read `asMedia`). */
     media?: LlmImagePart[]
+    /** Optional "deliver this blob file to the user" intent (send_file_to_user). */
+    deliverFile?: DeliverFile
   }>
 }
 
@@ -331,6 +334,13 @@ export interface ChatResult {
   declined?: boolean
   /** Content for the persisted `kind:'declined'` history row (set when declined). */
   declinedContent?: string
+  /**
+   * Blob files the agent chose to deliver to the user this turn (via
+   * `send_file_to_user`), in call order. The caller turns these into a `files`
+   * JSON field (heartbeat / ?stream=false) or a `file` SSE event (streaming),
+   * each carrying the `/file?key=…` download URL.
+   */
+  files?: DeliverFile[]
 }
 
 /** Neutral reply for a tool-only turn whose context budget forces an early close (same wording as the streaming chat path). */
@@ -891,6 +901,9 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
 
   const current: LlmMessage[] = messages.map((message) => ({ ...message }))
   const toolResults: ToolRunRecord[] = []
+  // Files the agent asked to deliver to the user (via send_file_to_user), in
+  // call order. Surfaced through ChatResult.files for the /chat response.
+  const files: DeliverFile[] = []
   // Every round's spoken text is preserved (mirrors the streaming chat loop)
   // when `accumulateText` is set, so the JSON path never loses the
   // intermediate half-sentences that precede a tool round.
@@ -951,9 +964,9 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
         const reasoningAll = reasoningParts.join('')
         if (!accumulateText) {
           const last = current.filter((message) => message.role === 'assistant').at(-1)
-          return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords }
+          return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords, files }
         }
-        return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords }
+        return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords, files }
       }
       throw error
     }
@@ -976,11 +989,11 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
         toolResults: [],
       })
       if (!accumulateText) {
-        return { text: content, turns, toolResults, reasoning: reasoningAll, turnRecords }
+        return { text: content, turns, toolResults, reasoning: reasoningAll, turnRecords, files }
       }
       // Natural end: the accumulated spoken text, or '' when the model produced
       // nothing at all (the chat endpoint maps '' to '（模型没有输出正文）').
-      return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords }
+      return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords, files }
     }
 
     // Per-round cap (P1-1): the assistant message and the execution loop share
@@ -1005,6 +1018,7 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
         isError: boolean
         declined?: boolean
         declineReason?: string
+        deliverFile?: DeliverFile
       } => ({
         content: error instanceof Error ? `Tool error: ${error.message}` : `Tool error: ${String(error)}`,
         isError: true,
@@ -1028,8 +1042,12 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
           turnRecords,
           declined: true,
           declinedContent: result.declineReason,
+          files,
         }
       }
+      // send_file_to_user: register the deliver intent (the /chat response
+      // turns it into a file event / files field at the end of the turn).
+      if (result.deliverFile) files.push(result.deliverFile)
       const text = clampForModel(result.content)
       const run: ToolRunRecord = {
         name: call.name,
@@ -1074,12 +1092,12 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
     if (budgetExceeded) {
       if (!accumulateText) {
         const last = current.filter((message) => message.role === 'assistant').at(-1)
-        return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords }
+        return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords, files }
       }
       // Accumulated mode keeps every intermediate sentence; a tool-only round
       // with nothing spoken gets the neutral note (same wording as streaming),
       // never a misleading empty reply.
-      return { text: parts.join('') || TOOL_ONLY_REPLY_NOTE, turns, toolResults, reasoning: reasoningAll, turnRecords }
+      return { text: parts.join('') || TOOL_ONLY_REPLY_NOTE, turns, toolResults, reasoning: reasoningAll, turnRecords, files }
     }
   }
 
@@ -1087,9 +1105,9 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
   const reasoningAll = reasoningParts.join('')
   if (!accumulateText) {
     const last = current.filter((message) => message.role === 'assistant').at(-1)
-    return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords }
+    return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords, files }
   }
-  return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords }
+  return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords, files }
 }
 
 /** Model-reply text from a message; multimodal array content yields ''. */

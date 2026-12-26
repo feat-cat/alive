@@ -66,7 +66,7 @@ edgeone makers env set ALIVE_AUTH_TOKEN <your-token>
 edgeone makers deploy
 ```
 
-- Once set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>` (exact, case-sensitive).
+- Once set, `/chat`, `/file`, `/history`, `/stop` require `Authorization: Bearer <token>` (exact, case-sensitive).
 - **Required for public deployments.** Without it: anyone can read the full archive (including DeepSeek thinking — the agent's private internal monologue); anyone can POST `{ "source": "heartbeat" }` to trigger billed LLM turns or `{ "source": "timer" }` to bypass DND. Every entry point is behind `/chat`, and `requireAuth` intercepts uniformly.
 
 ## 5. MCP integration

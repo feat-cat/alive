@@ -25,7 +25,7 @@ EdgeOne Makers Functions (started on demand, no long-running process)
 
 The heartbeat's `replayMode` (replying to someone waiting) is **not distinguished by the `source` field**, but by the **trigger message content**: before appending the trigger message, `runHeartbeat` checks `hasPendingUserMessage` (whether the most recent non-structural store row is a real user message); if someone has not been replied to yet, the trigger message starts with `HEARTBEAT_REPLY_USER` ("reply to them now"), while the system prompt still only contains `HEARTBEAT_SYSTEM` — the two modes share the same heartbeat path.
 
-The currently routable entry points are `/chat`, `/history`, `/stop`.
+The currently routable entry points are `/chat`, `/file`, `/history`, `/stop`.
 
 ## System-prompt composition
 
@@ -95,7 +95,7 @@ Blob keys prefixed with `memory/` are **agent-global** (not prefixed per convers
 - **Connection flow**: `initialize` (captures `Mcp-Session-Id`) → `notifications/initialized` (fire-and-forget, failures ignored) → `tools/list`. Each request has a 15s timeout (`MCP_DEFAULT_TIMEOUT_MS`). Clients are cached per instance (`mcpClientCache`), no repeated handshakes within the same instance; concurrent discovery of the same URL is deduplicated (`mcpInFlight`).
 - **Tool injection**: each server's tools are named `<name>_<tool>` (e.g. `sched_timer_create`), **making it impossible to shadow a built-in tool**; even if a server happens to also have a tool called `web_search`, it only becomes `<server>_web_search`. `tools/call` failures return `{ content, isError: true }`, never throwing. Tool results are truncated to `MCP_TOOL_RESULT_MAX=4000` characters.
 
-The built-in tool table currently has **29 tools** (`buildTools` in `_tools.ts`):
+The built-in tool table currently has **30 tools** (`buildTools` in `_tools.ts`):
 
 - **blob (7)**: `blob_read` / `blob_write` / `blob_edit` / `blob_list` / `blob_delete` / `blob_to_sandbox` / `blob_from_sandbox` — strongly-consistent Blob persistence. `blob_read` and `workspace_read` support `asMedia:true` to return image-typed keys (png/jpg/jpeg/gif/webp extensions, ≤4MB) as OpenAI multimodal `image_url` content, letting the model "see" images.
 - **workspace (5)**: `workspace_list` / `workspace_read` / `workspace_write` / `workspace_edit` / `workspace_run_command` — sandbox workspace tools; writes are mirrored to Blob (`projects/<conversation>/workspace/…`) as they happen, and at turn end if any were used `snapshotWorkspaceToBlob` snapshots all files including command artifacts back to Blob. **Only calling these tools opens a sandbox.**
@@ -105,6 +105,7 @@ The built-in tool table currently has **29 tools** (`buildTools` in `_tools.ts`)
 - **dnd (3)**: `dnd_set` / `dnd_clear` / `dnd_get`.
 - **web (3)**: `web_search` (anonymous AnySearch) / `web_fetch` (EdgeOne-native fetch + local HTML stripping) / `web_download` (downloads files into Blob, ≤25MB).
 - **decline (1)**: `decline_response` — the model's explicit "choose not to respond" exit; calling it ends the round immediately without producing text and writes a `kind:'declined'` context row.
+- **send_file_to_user (1)**: `send_file_to_user` — the agent's "give this blob file to the user" exit; it validates the blob key (rejecting `memory/` and `_internal/`), confirms the blob exists, and returns a `deliverFile` intent (key/name/mime/size). The /chat turn then surfaces it as a `file` SSE event (streaming) or a `files` JSON field (heartbeat / ?stream=false) with a `/file?key=…` download URL the frontend can hit (images are served inline so the browser shows them).
 
 The `_internal/` area is hidden from the AI: `scopedBlobKey` throws "no permission" for `_internal/`, `blob_list` never lists it (even when `_internal/` is explicitly requested), and only system code accesses it through `_internal.ts` helpers. Currently stored under `_internal/`: DND state, the turn-active marker (`_internal/turn-active-<conv>.json`), and the interjection queue (`_internal/queue-<conv>.json`).
 
@@ -125,5 +126,6 @@ All endpoints map exceptions to stable JSON errors via `errorResponse` (abort-cl
 | Endpoint | Method | Auth | Description |
 | --- | --- | --- | --- |
 | `/chat` | POST | Bearer when `ALIVE_AUTH_TOKEN` is set | The only main entry. `source=heartbeat` → heartbeat path; `source=timer` → scheduled message; anything else → chat path (SSE by default, `?stream=false` / `{stream:false}` falls back to JSON). Supports `images[]` image input (base64 `data:` URLs, ≤3 images, ≤4MB each, only png/jpg/jpeg/gif/webp). |
+| `/file` | GET | Same | Downloads a blob file the agent delivered via `send_file_to_user` (`?key=<blobKey>`); rejects `memory/`/`_internal/` keys, 404 for missing blobs, serves inline for images. |
 | `/history` | GET | Same | Reads the complete chatlog archive. |
 | `/stop` | POST | Same | Aborts an active run for a conversation (delegates to platform `abortActiveRun`). |

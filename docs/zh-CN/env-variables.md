@@ -9,7 +9,7 @@
 | `AI_GATEWAY_MODEL` | 否 | `context.env` | 模型名，默认 `@makers/deepseek-v4-flash`。支持 `[1m]`/`[256k]` 上下文窗口标记和 `:none\|:low\|:medium\|:high\|:max` 推理档位后缀（详见下文）。 |
 | `ALIVE_TZ` | 否 | `context.env.ALIVE_TZ`（`readTimeZone`） | 喂给 AI 的墙钟所用 IANA 时区（如 `Asia/Shanghai`）。EdgeOne Functions 运行在 UTC，要北京时间就设 `ALIVE_TZ=Asia/Shanghai`；不设置/为空 = 函数本地时区；无效时区名由 `Intl.DateTimeFormat` 抛错并回落本地。 |
 | `ALIVE_MCP_SERVERS` | 否 | `context.env` | 逗号分隔的公共 MCP 服务器 root URL 列表。每台服务器的工具以 `<name>_<tool>` 注入。支持 `name:https://…` 短前缀与 URL 后 `#token`。只接受 https；连不上的服务器被跳过（best-effort）。 |
-| `ALIVE_AUTH_TOKEN` | 否* | `context.env`（`authToken`） | 可选 Bearer Token。设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`（精确、大小写敏感比较，注意非 timing-safe）。**公开部署必须设置**。 |
+| `ALIVE_AUTH_TOKEN` | 否* | `context.env`（`authToken`） | 可选 Bearer Token。设置后 `/chat`、`/file`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`（精确、大小写敏感比较，注意非 timing-safe）。**公开部署必须设置**。 |
 | `ALIVE_LLM_EXTRA` | 否 | `context.env`（`parseLlmExtraEnv`） | 可选**原始 JSON 对象字符串**，其顶层属性会以**最高优先级**合并进每次发给 AI 网关的 LLM 请求 body。**只有采样参数白名单**上的键能覆盖固定默认（`temperature`、`max_tokens`、`top_p`、`reasoning_effort`、`thinking`、`seed`、`presence_penalty`、`frequency_penalty`）；结构性字段（`model`、`stream`、`messages`、`tools`）永不可被覆盖。alive **不解析/校验/理解**内容，只透传白名单内的键；非法 JSON 静默忽略。 |
 | `ALIVE_MAX_TOOLS` | 否 | `context.env`（`resolveMaxTools`） | 每轮最多执行的工具数，**聊天和心跳统一生效**。正整数 → 用该值（**上限保护：clamp 到 8**）；`0` → **禁用所有工具**（不向模型提供任何工具定义，等价纯文本对话）；未设置/非法/负数 → 默认 4。 |
 
