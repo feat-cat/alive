@@ -50,6 +50,7 @@ import {
   requireAuth,
   resolveConversationId,
   resolveMaxTools,
+  resolveTurnTimeoutMs,
   safeSegment,
   sseDone,
   sseEvent,
@@ -237,11 +238,15 @@ export function detectMessageMerge(
  * expires; `expired()` distinguishes the two so callers can surface a clear
  * "这条请求跑太久了" error instead of a silent client-style abort. Both signals
  * are listened to, so the request `signal` keeps passing through unchanged.
+ *
  * `timeoutMs` is an injectable test seam (defaults to CHAT_TURN_TIMEOUT_MS).
+ * Pass `undefined` (from `resolveTurnTimeoutMs` when ALIVE_TURN_TIMEOUT_MS is
+ * unset/0/invalid) for an UNLIMITED wall-clock budget: no timer is armed, so
+ * `expired()` stays false forever and only the external signal aborts.
  */
 function createTurnBudget(
   external: AbortSignal | undefined,
-  timeoutMs = CHAT_TURN_TIMEOUT_MS,
+  timeoutMs: number | undefined = CHAT_TURN_TIMEOUT_MS,
 ): {
   signal: AbortSignal
   expired: () => boolean
@@ -249,10 +254,11 @@ function createTurnBudget(
 } {
   const controller = new AbortController()
   let expired = false
-  const timer = setTimeout(() => {
-    expired = true
-    controller.abort()
-  }, timeoutMs)
+  const timer =
+    timeoutMs === undefined ? undefined : setTimeout(() => {
+      expired = true
+      controller.abort()
+    }, timeoutMs)
   const onAbort = () => controller.abort()
   if (external?.aborted) controller.abort()
   external?.addEventListener('abort', onAbort, { once: true })
@@ -260,7 +266,7 @@ function createTurnBudget(
     signal: controller.signal,
     expired: () => expired,
     dispose: () => {
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
       external?.removeEventListener('abort', onAbort)
     },
   }
@@ -370,15 +376,21 @@ export async function runChat(
   // Wall-clock budget for the whole turn (P2-3): independent of the client's
   // request signal so a tool-heavy loop cannot run forever; the timeout aborts
   // the internal signal and surfaces CHAT_TIMEOUT_MESSAGE instead of a silent
-  // client-style abort.
-  const budget = createTurnBudget(signal, timeoutMs)
+  // client-style abort. `ALIVE_TURN_TIMEOUT_MS` sets the budget; a positive
+  // value bounds the whole turn, while unset/0/invalid means UNLIMITED (no
+  // wall-clock abort — only the tool-count budget and the platform ceiling
+  // bound it). The `timeoutMs` option is a test-only seam that applies only
+  // when the env is unlimited.
+  const budgetMs = resolveTurnTimeoutMs(context) ?? timeoutMs
+  const budget = createTurnBudget(signal, budgetMs)
   const tools = await buildToolsAsync({
     context,
     conversationId,
     signal: budget.signal,
     // C1: bound the workspace commands to this turn's wall-clock budget too,
     // matching the heartbeat path (a long build must never overshoot the turn).
-    deadlineAt: Date.now() + (timeoutMs ?? CHAT_TURN_TIMEOUT_MS),
+    // With an unlimited budget (undefined) commands clamp only to [1,300]s.
+    deadlineAt: budgetMs === undefined ? undefined : Date.now() + budgetMs,
   })
   const baseMessages: LlmMessage[] = [
     { role: 'system', content: `${persona}\n\n${CHAT_MODE_SYSTEM()}` },
@@ -584,13 +596,17 @@ async function* chatStreamGenerator(
   // Wall-clock budget for the whole turn (P2-3): independent of the client's
   // request signal so a tool-heavy streaming loop cannot run forever; on
   // expiry the descriptive CHAT_TIMEOUT_MESSAGE error replaces a silent abort.
-  const budget = createTurnBudget(signal, timeoutMs)
+  // `ALIVE_TURN_TIMEOUT_MS` sets the budget (positive bounds the whole turn;
+  // unset/0/invalid = UNLIMITED). The `timeoutMs` option is a test-only seam
+  // that applies only when the env is unlimited.
+  const budgetMs = resolveTurnTimeoutMs(context) ?? timeoutMs
+  const budget = createTurnBudget(signal, budgetMs)
   const tools = await buildToolsAsync({
     context,
     conversationId,
     signal: budget.signal,
     // C1: bound workspace commands to this turn's wall-clock budget.
-    deadlineAt: Date.now() + (timeoutMs ?? CHAT_TURN_TIMEOUT_MS),
+    deadlineAt: budgetMs === undefined ? undefined : Date.now() + budgetMs,
   })
   // Feature ②: mark the turn active (queued interrupts join the next LLM request).
   await setActiveTurn(context, conversationId, activeTurnMarker())

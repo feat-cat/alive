@@ -43,6 +43,16 @@ export const PLAY_TURN_TIMEOUT_MS = 100_000
 export const LLM_TIMEOUT_MS = 90_000
 
 /**
+ * Silent-output timeout for a single STREAMING LLM request. As long as the
+ * gateway keeps emitting content/reasoning deltas the request is never
+ * interrupted; only when it stays silent for this long (no new delta at all) is
+ * the stream ended — and the text accumulated so far is treated as the model's
+ * answer. Non-streaming calls cannot observe per-delta progress, so they keep
+ * the longer `LLM_TIMEOUT_MS` total budget instead.
+ */
+export const LLM_IDLE_TIMEOUT_MS = 30_000
+
+/**
  * Max tool calls executed per round in an LLM loop — prevents a single turn
  * from flooding the context with dozens of results while still allowing a
  * small parallel batch. Single source of truth shared by the JSON loop
@@ -93,6 +103,36 @@ export function resolveMaxTools(context: MakersContext): number {
  * runaway tool session inside the DeepSeek V4 context budget.
  */
 export const TOOL_RESULT_CONTEXT_BUDGET = 32_000
+
+/**
+ * Environment variable that overrides the whole-turn wall-clock budget for an
+ * autonomous/interactive turn (heartbeat + chat + sandbox commands alike).
+ * See `resolveTurnTimeoutMs`.
+ */
+export const TURN_TIMEOUT_ENV = 'ALIVE_TURN_TIMEOUT_MS'
+
+/**
+ * Resolve the whole-turn wall-clock budget from `ALIVE_TURN_TIMEOUT_MS` (read
+ * via `context.env` — never `process.env`, the project iron rule).
+ *
+ * - positive unsigned integer → that many milliseconds bound the entire turn
+ *   (LLM rounds + tool execution + sandbox commands);
+ * - `0` / unset / non-integer / negative / whitespace → `undefined` (unlimited):
+ *   no wall-clock abort is armed; the turn is bounded only by the tool-count
+ *   budget (`ALIVE_MAX_TOOLS`) and the platform's own ~30-minute ceiling.
+ *
+ * Returns `undefined` for unlimited, or the ms budget for a bounded turn.
+ */
+export function resolveTurnTimeoutMs(context: MakersContext): number | undefined {
+  const raw = envString(context, TURN_TIMEOUT_ENV)
+  if (!raw) return undefined
+  // A pure unsigned integer only — rejects signs, decimals, whitespace and junk
+  // ("3", "007", "120000" are valid; "-1", "4.5", "abc", " 3", "" are not).
+  if (!/^\d+$/.test(raw)) return undefined
+  const value = Number(raw)
+  if (value === 0) return undefined
+  return value
+}
 
 /**
  * User-facing message when an interactive chat turn exceeds its wall-clock

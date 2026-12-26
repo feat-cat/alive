@@ -25,11 +25,11 @@
  * HeartbeatResult JSON envelope). edgeone.json no longer schedules /heartbeat.
  */
 import {
-  PLAY_TURN_TIMEOUT_MS,
   SELF_ID,
   STORE_READ_LIMIT,
   nowIso,
   resolveMaxTools,
+  resolveTurnTimeoutMs,
   type MakersContext,
 } from './_shared.ts'
 import { type ChatResult } from './_llm.ts'
@@ -211,12 +211,16 @@ export async function runHeartbeat(
   // ever reaches a model that cannot see.
   const history = await loadMessages(context, conversationId)
 
-  // Short-turn budget: abort the LLM loop at PLAY_TURN_TIMEOUT_MS and when the
-  // platform signal fires. The same signal is threaded into the tool registry
-  // so tool execution is also abortable and long commands clamp to the
-  // remaining budget. A pure-text heartbeat finishes long before the timer.
+  // Whole-turn wall-clock budget (ALIVE_TURN_TIMEOUT_MS): undefined means
+  // UNLIMITED — no wall-clock abort is armed, the turn is bounded only by the
+  // tool-count budget (ALIVE_MAX_TOOLS) + the platform's ~30min ceiling. A
+  // positive value aborts the LLM loop at that budget and when the platform
+  // signal fires. The same signal is threaded into the tool registry so tool
+  // execution is also abortable; with no budget, sandbox commands clamp only to
+  // their own [1,300]s range (deadlineAt is undefined) — never to a wall clock.
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), PLAY_TURN_TIMEOUT_MS)
+  const turnBudget = resolveTurnTimeoutMs(context)
+  const timer = turnBudget === undefined ? undefined : setTimeout(() => controller.abort(), turnBudget)
   const onAbort = () => controller.abort()
   if (options.signal?.aborted) controller.abort()
   options.signal?.addEventListener('abort', onAbort, { once: true })
@@ -232,7 +236,7 @@ export async function runHeartbeat(
     context,
     conversationId,
     signal: controller.signal,
-    deadlineAt: Date.now() + PLAY_TURN_TIMEOUT_MS,
+    deadlineAt: turnBudget === undefined ? undefined : Date.now() + turnBudget,
     onWorkspaceTool: () => {
       workspaceToolCalled = true
     },
@@ -284,7 +288,7 @@ export async function runHeartbeat(
     await archiveHeartbeatErrorBestEffort(context, error)
     throw error
   } finally {
-    clearTimeout(timer)
+    if (timer !== undefined) clearTimeout(timer)
     options.signal?.removeEventListener('abort', onAbort)
     await clearActiveTurn(context, conversationId)
   }

@@ -6,7 +6,7 @@
 import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, parseLlmExtraEnv, requireGatewayEnv, setLlmRetryForTesting, streamChatCompletion, stripImageContent, toolResultContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
+import { buildChatBody, chatCompletion, degradeVisionMessages, isVisionUnsupportedError, parseContextWindow, parseGatewayModel, parseLlmExtraEnv, requireGatewayEnv, setLlmIdleTimeoutForTesting, setLlmRetryForTesting, streamChatCompletion, stripImageContent, toolResultContent, TOOL_ONLY_REPLY_NOTE, withProviderMessageName, type LlmMessage, type LlmToolCall } from '../agents/_llm.ts'
 import { gatewayEnv, makeContext } from './_helpers.ts'
 
 /** Instant retries for the test suite: retries still happen, but never sleep. */
@@ -19,6 +19,7 @@ beforeEach(() => {
 afterEach(() => {
   mock.restoreAll()
   setLlmRetryForTesting(null)
+  setLlmIdleTimeoutForTesting(null)
 })
 
 describe('withProviderMessageName (DeepSeek strict serde: messages[1] missing field name)', () => {
@@ -1141,6 +1142,91 @@ describe('streamChatCompletion (SSE)', () => {
       /AI gateway HTTP 503/,
     )
   })
+
+  test('silent timeout: a stream with steady output is never interrupted and completes normally', async () => {
+    // Even with a very short idle window, continuous content deltas reset the
+    // silent clock each chunk, so the full stream is read to [DONE] untouched.
+    setLlmIdleTimeoutForTesting(40)
+    const deltas: string[] = []
+    mock.method(globalThis, 'fetch', async () =>
+      sseStreamResponse([
+        sseData({ choices: [{ delta: { content: '你' } }] }),
+        sseData({ choices: [{ delta: { content: '好' } }] }),
+        sseData({ choices: [{ delta: { content: '呀' } }] }),
+        'data: [DONE]\n\n',
+      ]))
+
+    const result = await streamChatCompletion({
+      context,
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      onDelta: (delta) => deltas.push(delta),
+    })
+    assert.deepEqual(deltas, ['你', '好', '呀'])
+    assert.equal(result.text, '你好呀')
+    assert.deepEqual(result.toolCalls, [])
+  })
+
+  test('silent timeout: a stream that goes quiet returns the already-generated text as a NORMAL answer (no error)', async () => {
+    // Emit one content delta, then leave the stream open and silent. With a
+    // short injected idle window, the silent timeout fires, ends the stream and
+    // returns the accumulated text (interrupt == normal answer) instead of
+    // throwing an AbortError.
+    setLlmIdleTimeoutForTesting(30)
+    const encoder = new TextEncoder()
+    const first = sseData({ choices: [{ delta: { content: '说了一半' } }] })
+    // Open-ended stream: enqueues the first frame, then never produces more and
+    // never closes. The idle timer cancels the reader, resolving read() to done.
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(first))
+      },
+    })
+    mock.method(globalThis, 'fetch', async () => new Response(body, { status: 200 }))
+
+    const deltas: string[] = []
+    const result = await streamChatCompletion({
+      context,
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      onDelta: (delta) => deltas.push(delta),
+    })
+    assert.deepEqual(deltas, ['说了一半'])
+    assert.equal(result.text, '说了一半')
+    // In-progress/unknown tool calls are discarded; only the text is the answer.
+    assert.deepEqual(result.toolCalls, [])
+  })
+
+  test('silent timeout discards a half-streamed tool_call and keeps only the spoken text', async () => {
+    setLlmIdleTimeoutForTesting(30)
+    const encoder = new TextEncoder()
+    // The model starts a tool_call (name set, arguments incomplete) then goes
+    // silent. The idle timeout must drop the in-progress tool_call and return
+    // the spoken text (if any) as a normal answer — never onToolCalls with a
+    // half-built call.
+    const chunk = sseData({
+      choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'echo', arguments: '{"a":' } }] } }],
+    })
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(chunk))
+      },
+    })
+    mock.method(globalThis, 'fetch', async () => new Response(body, { status: 200 }))
+
+    const toolCalls: LlmToolCall[][] = []
+    const result = await streamChatCompletion({
+      context,
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      tools,
+      onDelta: () => {},
+      onToolCalls: (calls) => toolCalls.push(calls),
+    })
+    assert.equal(toolCalls.length, 0)
+    assert.equal(result.text, '')
+    assert.deepEqual(result.toolCalls, [])
+  })
 })
 
 describe('LLM request auto-retry (transient gateway failures)', () => {
@@ -1224,7 +1310,7 @@ describe('LLM request auto-retry (transient gateway failures)', () => {
     assert.equal(calls, 1)
   })
 
-  test('does not retry an AbortError (user cancel / timeout)', async () => {
+  test('does not retry an AbortError: a single-call interrupt resolves as a normal answer', async () => {
     let calls = 0
     mock.method(globalThis, 'fetch', async () => {
       calls += 1
@@ -1233,16 +1319,17 @@ describe('LLM request auto-retry (transient gateway failures)', () => {
       throw abort
     })
 
-    await assert.rejects(
-      chatCompletion({
-        context,
-        conversationId: 'eo-test',
-        messages: [{ role: 'user', content: 'go' }],
-        maxTurns: 1,
-      }),
-      (error: unknown) => error instanceof Error && error.name === 'AbortError',
-    )
-    assert.equal(calls, 1)
+    // "Interrupt == normal answer" (silent-timeout semantics): an LLM single-call
+    // abort is NOT retried and does NOT turn the turn into an error — whatever was
+    // already generated is returned as a normal result (here nothing, so '').
+    const result = await chatCompletion({
+      context,
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      maxTurns: 1,
+    })
+    assert.equal(calls, 1) // never retried
+    assert.equal(result.text, '')
   })
 
   test('retries a 503 gateway error (blocking path)', async () => {
@@ -1338,6 +1425,67 @@ describe('LLM request auto-retry (transient gateway failures)', () => {
     )
     assert.equal(calls, 1)
     assert.deepEqual(deltas, ['前半', '段'])
+  })
+})
+
+describe('non-streaming interrupt == normal answer (single-call silent timeout)', () => {
+  test('an AbortError from the LLM single call ends the loop and returns the accumulated text', async () => {
+    // Round 1 returns some prose + a tool call; round 2 (the re-request) times
+    // out. The turn must NOT error: the already-generated prose is returned as
+    // the normal final answer.
+    const argsA = JSON.stringify({ a: 1 })
+    let calls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '先想了一半', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'echo', arguments: argsA } }] } }] }),
+          { status: 200 },
+        )
+      }
+      const abort = new Error('LLM request aborted')
+      abort.name = 'AbortError'
+      throw abort
+    })
+
+    const result = await chatCompletion({
+      context,
+      conversationId: 'eo-test',
+      messages: [{ role: 'user', content: 'go' }],
+      toolRunner: async (name, args) => ({ content: `ran ${name}`, isError: false }),
+      maxTurns: 3,
+      accumulateText: true,
+    })
+
+    assert.equal(calls, 2)
+    // The half-said sentence survives as the answer; no error is thrown.
+    assert.equal(result.text, '先想了一半')
+  })
+
+  test('an external / wall-clock abort is NOT swallowed and still propagates', async () => {
+    // The budget/external signal aborts BEFORE the single call starts -> withLlmRetry
+    // throws the generic AbortError ('Aborted'), which must propagate (so the caller
+    // can surface the wall-clock CHAT_TIMEOUT_MESSAGE) rather than be treated as a
+    // normal answer.
+    let calls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1
+      throw new Error('never reached')
+    })
+    const controller = new AbortController()
+    controller.abort()
+
+    await assert.rejects(
+      chatCompletion({
+        context,
+        conversationId: 'eo-test',
+        messages: [{ role: 'user', content: 'go' }],
+        signal: controller.signal,
+        maxTurns: 1,
+      }),
+      (error: unknown) => error instanceof Error && error.name === 'AbortError' && error.message !== 'LLM request aborted',
+    )
+    assert.equal(calls, 0)
   })
 })
 

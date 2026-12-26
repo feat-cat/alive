@@ -317,6 +317,27 @@ describe('runHeartbeat', () => {
     await assert.rejects(() => runHeartbeat(withGatewayEnv(store)), /AI gateway HTTP 503/)
   })
 
+  test('ALIVE_TURN_TIMEOUT_MS: a positive budget aborts the whole turn when the gateway hangs', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    // A gateway fetch that never resolves on its own; only the turn wall-clock
+    // abort can end it.
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted by turn budget')))
+      })
+    })
+
+    const context = makeContext({
+      store,
+      env: { ...gatewayEnv(), ALIVE_TURN_TIMEOUT_MS: '20' } as Env,
+    })
+
+    await assert.rejects(
+      () => runHeartbeat(context),
+      (error: unknown) => error instanceof Error && error.name === 'AbortError',
+    )
+  })
+
   test('LLM 503 with zero workspace calls: sandbox is never activated (no commands.run)', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
     const sandbox = makeMockSandbox()

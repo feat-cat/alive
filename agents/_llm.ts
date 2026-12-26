@@ -14,6 +14,7 @@ import {
   DEFAULT_MAX_TURNS,
   DEFAULT_MODEL,
   envString,
+  LLM_IDLE_TIMEOUT_MS,
   LLM_TIMEOUT_MS,
   resolveMaxTools,
   TOOL_RESULT_CONTEXT_BUDGET,
@@ -657,6 +658,21 @@ let activeRetryPolicy: LlmRetryPolicy = {
   backoffMs: LLM_RETRY_BACKOFF_MS,
 }
 
+/** Test seam: short idle-timeout for the streaming silent timeout. Tests inject
+ * a tiny value so the "30s of silence" path can be exercised without a real
+ * sleep. Production uses `LLM_IDLE_TIMEOUT_MS` (30s). */
+let activeIdleTimeoutMs: number = LLM_IDLE_TIMEOUT_MS
+
+/**
+ * Test seam: replace the streaming idle-timeout value (e.g. a few ms so a test
+ * can force a silent stream to end without waiting 30s), or `null` to restore
+ * the production default. Mirrors `setLlmRetryForTesting` — production never
+ * calls this.
+ */
+export function setLlmIdleTimeoutForTesting(ms: number | null): void {
+  activeIdleTimeoutMs = ms ?? LLM_IDLE_TIMEOUT_MS
+}
+
 /**
  * Test seam: replace the active retry policy (e.g. `{ maxRetries: 3,
  * backoffMs: [0, 0, 0] }`) so retries are instant, or `null` to restore the
@@ -904,15 +920,43 @@ export async function chatCompletion(options: ChatOptions): Promise<ChatResult> 
     // Last round: tools are withheld so the model MUST answer in words — it
     // can't end the conversation with a tool call.
     const roundTools = turns >= maxTurns ? [] : tools
-    const { content, reasoning, toolCalls } = await singleCall(
-      context,
-      conversationId,
-      current,
-      roundTools,
-      signal,
-      temperature,
-      maxTokens,
-    )
+    let content: string
+    let reasoning: string
+    let toolCalls: LlmToolCall[]
+    try {
+      ;({ content, reasoning, toolCalls } = await singleCall(
+        context,
+        conversationId,
+        current,
+        roundTools,
+        signal,
+        temperature,
+        maxTokens,
+      ))
+    } catch (error) {
+      // Interrupt == normal answer (silent-timeout semantics): when a SINGLE
+      // call times out (its own AbortError, `LLM request aborted`) mid-loop it
+      // must NOT turn the whole request into an error. Whatever was already
+      // generated (prior rounds' prose/reasoning, or for accumulateText callers
+      // every kept intermediate sentence) is returned as the model's final
+      // answer and the loop ends — the caller persists it as a normal assistant
+      // reply. An external/wall-clock abort (`Aborted`) or a genuine
+      // gateway/network failure is NOT swallowed and still propagates.
+      if (
+        error instanceof Error &&
+        error.name === 'AbortError' &&
+        error.message === 'LLM request aborted' &&
+        !signal?.aborted
+      ) {
+        const reasoningAll = reasoningParts.join('')
+        if (!accumulateText) {
+          const last = current.filter((message) => message.role === 'assistant').at(-1)
+          return { text: textOf(last), turns, toolResults, reasoning: reasoningAll, turnRecords }
+        }
+        return { text: parts.join(''), turns, toolResults, reasoning: reasoningAll, turnRecords }
+      }
+      throw error
+    }
 
     // Keep whatever the model said this round. An empty-text round (model only
     // emits tool_calls, no prose) must not affect later rounds.
@@ -1253,8 +1297,14 @@ async function streamFetchOnce(
 
 /**
  * Drain an accepted SSE stream into `onDelta` / `onReasoning` / `onToolCalls`.
- * Runs under its own LLM_TIMEOUT_MS so a slow stream still has a deadline; a
- * mid-stream failure throws (no retry — deltas may already have been delivered).
+ * Runs a SILENT timeout (`LLM_IDLE_TIMEOUT_MS`): the stream is only ended when
+ * NO content / reasoning / tool_call delta arrives for that long — a steady
+ * stream of output is never interrupted, however long it runs. When the idle
+ * timeout fires, whatever text already streamed is returned as the model's
+ * NORMAL answer (`{ text, toolCalls: [] }`, onToolCalls skipped) so the caller
+ * persists the half-said sentence as a real assistant reply rather than an
+ * error. A mid-stream gateway failure still throws (no retry — deltas may
+ * already have been delivered); the external `signal` abort still throws.
  */
 async function readStreamResponse(
   body: ReadableStream<Uint8Array>,
@@ -1264,11 +1314,29 @@ async function readStreamResponse(
   onToolCalls: ((toolCalls: LlmToolCall[]) => void) | undefined,
 ): Promise<StreamChatResult> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS)
   if (signal?.aborted) controller.abort()
   const onAbort = () => controller.abort()
   signal?.addEventListener('abort', onAbort, { once: true })
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  // Silent timeout: fired only after LLM_IDLE_TIMEOUT_MS of NO output delta.
+  // On fire the stream is ended normally (the reader is cancelled and the loop
+  // breaks out to the normal return), NOT aborted — so the accumulated text is
+  // treated as the model's answer instead of an error.
+  let idleExpired = false
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const armIdle = (): void => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      idleExpired = true
+      if (reader) {
+        try {
+          void reader.cancel()
+        } catch {
+          /* reader already closed/errored */
+        }
+      }
+    }, activeIdleTimeoutMs)
+  }
 
   try {
     reader = body.getReader()
@@ -1276,14 +1344,25 @@ async function readStreamResponse(
     let buffer = ''
     let text = ''
     const toolCallAccumulator = new Map<number, { id: string; name: string; arguments: string }>()
+    armIdle()
 
     outer: while (true) {
       if (controller.signal.aborted) throwAbort()
-      const { done, value } = await reader.read()
+      let chunk: ReadableStreamReadResult<Uint8Array>
+      try {
+        chunk = await reader.read()
+      } catch (error) {
+        // The idle timer cancelled the reader to end a silent stream normally.
+        if (idleExpired) break
+        throw error
+      }
+      if (idleExpired) break
+      const { done, value } = chunk
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
       buffer = lines.pop() ?? ''
+      let sawDelta = false
       for (const line of lines) {
         const clean = line.trim()
         if (!clean.startsWith('data:')) continue
@@ -1298,6 +1377,7 @@ async function readStreamResponse(
         }
         const delta = extractStreamDelta(parsed)
         for (const toolCallDelta of delta.toolCallDeltas) {
+          sawDelta = true
           const index = toolCallDelta.index ?? 0
           const current = toolCallAccumulator.get(index) ?? { id: '', name: '', arguments: '' }
           if (toolCallDelta.id) current.id = current.id || toolCallDelta.id
@@ -1305,12 +1385,23 @@ async function readStreamResponse(
           if (toolCallDelta.arguments) current.arguments += toolCallDelta.arguments
           toolCallAccumulator.set(index, current)
         }
-        if (delta.reasoning && onReasoning) onReasoning(delta.reasoning)
+        if (delta.reasoning && onReasoning) {
+          onReasoning(delta.reasoning)
+          sawDelta = true
+        }
         if (delta.content) {
           text += delta.content
           onDelta(delta.content)
+          sawDelta = true
         }
       }
+      // Any output this chunk resets the silent clock from the last delta.
+      if (sawDelta) armIdle()
+    }
+    if (idleExpired) {
+      // A silent timeout ended the stream: the half-said text is the answer and
+      // any in-progress tool calls are discarded (we can't know they're complete).
+      return { text, toolCalls: [] }
     }
     const toolCalls = buildAccumulatedToolCalls(toolCallAccumulator)
     if (toolCalls.length > 0 && onToolCalls) onToolCalls(toolCalls)
@@ -1330,7 +1421,7 @@ async function readStreamResponse(
         /* reader already closed/errored */
       }
     }
-    clearTimeout(timer)
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
     signal?.removeEventListener('abort', onAbort)
   }
 }
