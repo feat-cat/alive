@@ -50,17 +50,61 @@
   // -------------------------------------------------------------------------
   // 纯函数核心（浏览器 + Node 双可用，便于 node:test 测试）
   // -------------------------------------------------------------------------
+  /** SSE 字段行前缀：data/event/id/retry/冒号注释。用于识别事件边界。 */
+  function isSSEFieldStart(line) {
+    return (
+      line === '' ||
+      line.startsWith('data:') ||
+      line.startsWith('event:') ||
+      line.startsWith('id:') ||
+      line.startsWith('retry:') ||
+      line.startsWith(':')
+    );
+  }
+
   /**
-   * 把一个 SSE 字节串按空行分隔成事件行。返回 `{ event?:string, data:string }[]`。
-   * 只关心 `data:` 行；其它字段（id/event/retry）忽略。空 data 行被过滤。
+   * 把 SSE 字节串按事件边界切成完整事件块，返回 `{ events, remainder }`。
+   * `events` 是已闭合（以空行收尾）的事件块数组，`remainder` 是末尾尚未闭合的半截缓冲。
+   * 事件以空行分隔；但空行后若紧跟的仍是上一事件 data 的续行（非新字段、非注释），
+   * 则该空行属于 data 内容而非事件边界——这样 data 值里含 `\n\n` 时不会把事件切错块。
+   * `\r\n` 与 `\n` 两种行分隔都被 `/\r?\n/` 识别。
+   */
+  function splitSSEEvents(text) {
+    if (!text) return { events: [], remainder: '' };
+    const lines = text.split(/\r?\n/);
+    const blocks = [];
+    let cur = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line === '') {
+        const next = lines[i + 1];
+        if (next === undefined || isSSEFieldStart(next)) {
+          // 空行后是结束或新事件 → 当前事件闭合。
+          if (cur.length) blocks.push(cur);
+          cur = [];
+          continue;
+        }
+        // 空行后是 data 续行 → 空行是 data 内容的一部分，保留。
+        cur.push('');
+        continue;
+      }
+      cur.push(line);
+    }
+    return {
+      events: blocks.map((b) => b.join('\n')),
+      remainder: cur.join('\n'),
+    };
+  }
+
+  /**
+   * 把一个 SSE 字节串按事件边界解析成事件行。返回 `{ data:string }[]`。
+   * 只关心 `data:` 行；多行 data 值按续行拼接（含内部空行）。空 data 行被过滤。
    */
   function parseSSEChunk(text) {
     if (!text) return [];
+    const { events: blocks } = splitSSEEvents(text);
     const events = [];
-    // SSE 事件以空行分隔；每条内 data 行可能有多行，需拼接。
-    const blocks = text.split(/\r?\n\r?\n/);
     for (const block of blocks) {
-      if (!block.trim()) continue;
       const lines = block.split(/\r?\n/);
       let data = '';
       for (const line of lines) {
@@ -68,6 +112,14 @@
           const value = line.slice(5);
           // SSE 规定：data 行以单个空格开头时去掉该空格；空 data 行=空串。
           data += value.startsWith(' ') ? value.slice(1) : value;
+        } else if (
+          !line.startsWith('event:') &&
+          !line.startsWith('id:') &&
+          !line.startsWith('retry:') &&
+          !line.startsWith(':')
+        ) {
+          // 续行：多行 data 值的一部分（SSE 以 \n 拼接）。
+          data += (data ? '\n' : '') + line;
         }
         // 其它字段（event:/id:/retry:）对 /chat 无用，忽略。
       }
@@ -161,9 +213,11 @@
     parseSSELine,
     parseSSE,
     sseDataLines,
+    splitSSEEvents,
     classifyMime,
     generateConversationId,
     fileToDataURL,
+    buildRequestBody,
     MAX_FILE_SIZE,
     MAX_IMAGE_BYTES,
   };
@@ -297,6 +351,8 @@
   };
   let attachmentSeq = 0;
   let composerErrorTimer = 0;
+  // 所有在渲染中创建的智能体文件对象（含 blobUrl），resetConversation 统一回收。
+  let assistantFileRefs = new Set();
 
   // DOM 引用
   const el = {};
@@ -567,6 +623,8 @@
         size: Number(file.size) || 0,
         type: file.type || '',
         url,
+        // 保留 File/Blob 引用，发送时一次 FileReader.readAsDataURL 即可，避免两次转换。
+        blob: file,
       });
     }
 
@@ -763,6 +821,7 @@
       plainParagraphs: [],
       summary: null,
       files: null,
+      fileRefs: [], // 智能体发的文件对象（含 blobUrl），finalize/reset 时统一回收
     };
   }
 
@@ -934,6 +993,9 @@
       a.files.setAttribute('aria-label', '文件');
       a.body.appendChild(a.files);
     }
+    // 记录文件对象引用，finalize/reset 时统一回收其 blob URL。
+    a.fileRefs.push(file);
+    assistantFileRefs.add(file);
     const card = document.createElement('div');
     card.className = 'file-card ' + (file.mime && file.mime.startsWith('image/') ? 'is-image' : 'is-file');
     card.setAttribute('role', 'listitem');
@@ -961,6 +1023,8 @@
         img.classList.add('is-loading');
         loadFileIntoImage(file, img);
       }
+      // 图片释放（被浏览器卸载/从 DOM 移除）时兜底回收 blob URL。
+      img.onunload = () => { if (file && file.blobUrl) revokeFileBlob(file); };
       imgWrap.appendChild(img);
       card.appendChild(imgWrap);
     } else {
@@ -1066,6 +1130,12 @@
       if (!t.isFinished()) t.setCancelled();
     }
 
+    // 回收本回合智能体文件缓存的所有 blob URL，防止内存泄漏。
+    for (const f of (a.fileRefs || [])) {
+      revokeFileBlob(f);
+      assistantFileRefs.delete(f);
+    }
+
     a.root.classList.remove('is-generating');
 
     buildActions(a, outcome);
@@ -1093,6 +1163,14 @@
     return blobUrl;
   }
 
+  /** 释放一个文件对象的 blob URL（幂等），防止内存泄漏。 */
+  function revokeFileBlob(file) {
+    if (file && file.blobUrl) {
+      try { URL.revokeObjectURL(file.blobUrl); } catch { /* ignore */ }
+      file.blobUrl = null;
+    }
+  }
+
   /** 下载一个鉴权文件：先取 blob 再触发浏览器下载（跨域安全下载）。 */
   async function downloadAuthFile(file) {
     try {
@@ -1109,33 +1187,33 @@
     }
   }
 
-  /** 把待发送附件转成 alive 需要的 body（图片 → images[]，其它 → files[]）。 */
-  async function buildRequestBody(text, attachments) {
+  /** 浏览器端把附件转成 base64 data URL：优先用保留的 File/Blob，一次 FileReader 读取。 */
+  async function attachmentToDataUrl(att) {
+    let blob = att && att.blob;
+    if (!blob && att && att.url && att.url.startsWith('blob:')) {
+      try { blob = await (await fetch(att.url)).blob(); } catch { /* fallthrough */ }
+    }
+    if (!blob) return (att && att.dataUrl) || '';
+    try { return await CORE.fileToDataURL(blob); } catch { return ''; }
+  }
+
+  /**
+   * 把待发送附件转成 alive 需要的 body（纯逻辑，可测）：
+   * 图片 → images[]（base64 data URL），其它 → files[]。
+   * `toDataUrl` 由浏览器注入（FileReader 读 File/Blob），测试时可用假读取器替换。
+   * 附件在 addFiles 时保留了原始 File/Blob 引用，因此只需一次 FileReader.readAsDataURL。
+   */
+  async function buildRequestBody(text, attachments, toDataUrl) {
+    const read = toDataUrl || attachmentToDataUrl;
     const images = [];
     const files = [];
-    for (const att of attachments) {
-      if (att.kind === 'image' && att.url) {
-        // 图片：需要 base64 data URL。blob URL 需转回 data URL。
-        let dataUrl = att.dataUrl;
-        if (!dataUrl && att.url && att.url.startsWith('blob:')) {
-          try {
-            const blob = await (await fetch(att.url)).blob();
-            dataUrl = await new Promise((resolve, reject) => {
-              const r = new FileReader();
-              r.onload = () => resolve(typeof r.result === 'string' ? r.result : '');
-              r.onerror = () => reject(r.error || new Error('转换图片失败'));
-              r.readAsDataURL(blob);
-            });
-          } catch (e) {
-            dataUrl = null;
-          }
-        }
+    for (const att of attachments || []) {
+      if (att.kind === 'image') {
+        const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
         if (dataUrl) images.push(dataUrl);
-      } else if (att.kind === 'file' && att.url) {
-        const dataUrl = await fileToDataURL(await (await fetch(att.url)).blob());
-        if (dataUrl) {
-          files.push({ name: att.name, type: att.type || '', data: dataUrl });
-        }
+      } else if (att.kind === 'file') {
+        const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
+        if (dataUrl) files.push({ name: att.name, type: att.type || '', data: dataUrl });
       } else if (att.dataUrl) {
         if (att.kind === 'image') images.push(att.dataUrl);
         else files.push({ name: att.name, type: att.type || '', data: att.dataUrl });
@@ -1147,6 +1225,11 @@
     return body;
   }
 
+  /** 暴露给 /chat 调用：用浏览器注入的读取器构建 body。 */
+  async function buildChatBody(text, attachments) {
+    return buildRequestBody(text, attachments, attachmentToDataUrl);
+  }
+
   /** 读 SSE 响应流，逐事件回调。 */
   async function consumeSSE(response, onEvent, signal) {
     const reader = response.body.getReader();
@@ -1156,32 +1239,29 @@
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      // 按空行切块解析
-      let idx;
-      while ((idx = buffer.indexOf('\n\n')) !== -1) {
-        const block = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        const events = CORE.parseSSEChunk(block);
-        for (const ev of events) {
+      // 用事件边界感知的分割器切完整事件，末尾半截留在 buffer 等下一块拼齐。
+      const { events, remainder } = CORE.splitSSEEvents(buffer);
+      buffer = remainder;
+      for (const block of events) {
+        const parsedEvents = CORE.parseSSEChunk(block);
+        for (const ev of parsedEvents) {
           const parsed = CORE.parseSSELine(ev.data);
           if (signal && signal.aborted) return;
           onEvent(parsed);
           if (parsed.done) return;
         }
       }
-      // 兼容单独 \r 分隔
-      if (buffer.indexOf('\r\n') !== -1) {
-        const nlIdx = buffer.indexOf('\r\n');
-        if (nlIdx !== -1 && buffer.slice(nlIdx + 2).indexOf('\n') === -1) { /* partial */ }
-      }
     }
-    // 末尾残留
+    // 末尾残留（流结束但无收尾空行）
     if (buffer) {
-      const events = CORE.parseSSEChunk(buffer);
-      for (const ev of events) {
-        const parsed = CORE.parseSSELine(ev.data);
-        if (signal && signal.aborted) return;
-        onEvent(parsed);
+      const { events } = CORE.splitSSEEvents(buffer);
+      for (const block of events) {
+        const parsedEvents = CORE.parseSSEChunk(block);
+        for (const ev of parsedEvents) {
+          const parsed = CORE.parseSSELine(ev.data);
+          if (signal && signal.aborted) return;
+          onEvent(parsed);
+        }
       }
     }
   }
@@ -1231,10 +1311,12 @@
         if (ev.done) return;
         switch (ev.type) {
           case 'queued':
-            if (!a.thinking) ensureThinking(a);
+            if (s.thinking && !a.thinking) ensureThinking(a);
             if (a.thinking) { a.thinking.text.textContent = ev.content || '已排队，等待上一回合结束…'; }
             break;
           case 'reasoning_delta': {
+            // 用户关闭“显示思考过程”时不渲染思考块。
+            if (!s.thinking) break;
             const t = ensureThinking(a);
             if (!t.done) {
               t.text.textContent += ev.content || '';
@@ -1253,6 +1335,8 @@
           }
           case 'tool_call':
           case 'tool_result': {
+            // 用户关闭“显示工具调用”时不渲染工具卡片。
+            if (!s.tools) break;
             const sSpec = {
               title: ev.type === 'tool_call' ? `调用工具 ${ev.name || '…'}` : `${ev.name || '工具'} 结果`,
               args: typeof ev.arguments === 'string' ? ev.arguments : JSON.stringify(ev.arguments ?? ''),
@@ -1276,6 +1360,14 @@
               url: ev.url,
               description: ev.description,
             }));
+            break;
+          }
+          case 'summary': {
+            // 流式路径补 summary case：后端若发摘要事件则按开关渲染。
+            if (!s.summary) break;
+            const items = Array.isArray(ev.content) ? ev.content
+              : (typeof ev.content === 'string' && ev.content ? [ev.content] : []);
+            if (items.length) withAutoScroll(() => appendSummary(a, items));
             break;
           }
           case 'declined':
@@ -1467,7 +1559,7 @@
     updateSendState();
 
     try {
-      const body = await buildRequestBody(text, attachments);
+      const body = await buildChatBody(text, attachments);
       await runExchange(a, body, s, run);
     } catch (err) {
       console.error('[alive] 生成回复出现异常：', err);
@@ -1489,6 +1581,11 @@
     });
     if (!res.ok) {
       if (res.status === 401) {
+        // 令牌已失效：回到登录视图（错误信息在登录视图可见），并可聚焦输入。
+        clearToken();
+        clearConversationId();
+        state.token = '';
+        showLogin({ focus: true });
         showLoginError('令牌已失效，请重新登录');
         return;
       }
@@ -1509,13 +1606,20 @@
       const content = typeof m.content === 'string' ? m.content : (m.content ? JSON.stringify(m.content) : '');
       const reasoning = typeof m.reasoningContent === 'string' ? m.reasoningContent : '';
 
-      // 心跳：可折叠显示
-      if (kind === 'heartbeat' || kind === 'summary') {
+      // 心跳 / 摘要：按各自开关可折叠显示
+      if (kind === 'heartbeat') {
         if (!s.heartbeat) continue;
         appendSystemRow(kind, content);
         continue;
       }
+      if (kind === 'summary') {
+        if (!s.summary) continue;
+        appendSystemRow(kind, content);
+        continue;
+      }
       if (kind === 'tool') {
+        // 用户关闭“显示工具调用”时不渲染历史中的工具卡片。
+        if (!s.tools) continue;
         appendToolHistoryRow(m);
         continue;
       }
@@ -1866,6 +1970,9 @@
       }
     }
     state.messages = [];
+    // 回收所有智能体文件 blob URL（含流式中创建的图片/文件）。
+    for (const f of assistantFileRefs) revokeFileBlob(f);
+    assistantFileRefs = new Set();
     el.messages.replaceChildren();
     el.messages.removeAttribute('aria-busy');
     el.chatEmpty.hidden = false;
