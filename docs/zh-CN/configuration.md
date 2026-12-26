@@ -82,7 +82,7 @@ edgeone makers deploy
 ```
 
 - 每台服务器的工具以 `<name>_<tool>` 注入（`sched:…` → `sched_timer_create`），**绝不遮蔽**内置工具。
-- 只接受 https；连不上的服务器被跳过，不阻塞内置的 24 个工具。每次请求 15s 超时。
+- 只接受 https；连不上的服务器被跳过，不阻塞内置的 30 个工具。每次请求 15s 超时。
 - 工具结果截断到 4000 字符。
 
 ## 6. 部署到 EdgeOne Makers

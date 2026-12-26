@@ -117,18 +117,22 @@ export const TURN_TIMEOUT_ENV = 'ALIVE_TURN_TIMEOUT_MS'
  *
  * - positive unsigned integer → that many milliseconds bound the entire turn
  *   (LLM rounds + tool execution + sandbox commands);
- * - `0` / unset / non-integer / negative / whitespace → `undefined` (unlimited):
- *   no wall-clock abort is armed; the turn is bounded only by the tool-count
- *   budget (`ALIVE_MAX_TOOLS`) and the platform's own ~30-minute ceiling.
+ * - `0` → `undefined` (unlimited): no wall-clock abort is armed; the turn is
+ *   bounded only by the tool-count budget (`ALIVE_MAX_TOOLS`) and the platform's
+ *   own ~30-minute ceiling;
+ * - unset / empty / whitespace / non-integer / negative → the default
+ *   `PLAY_TURN_TIMEOUT_MS` (100s), so an unconfigured deployment still bounds a
+ *   heartbeat/chat turn and reserves ~20s for the final snapshot inside the
+ *   platform timeout. Only an explicit `0` opts out of the wall clock.
  *
  * Returns `undefined` for unlimited, or the ms budget for a bounded turn.
  */
 export function resolveTurnTimeoutMs(context: MakersContext): number | undefined {
   const raw = envString(context, TURN_TIMEOUT_ENV)
-  if (!raw) return undefined
+  if (!raw) return PLAY_TURN_TIMEOUT_MS
   // A pure unsigned integer only — rejects signs, decimals, whitespace and junk
   // ("3", "007", "120000" are valid; "-1", "4.5", "abc", " 3", "" are not).
-  if (!/^\d+$/.test(raw)) return undefined
+  if (!/^\d+$/.test(raw)) return PLAY_TURN_TIMEOUT_MS
   const value = Number(raw)
   if (value === 0) return undefined
   return value
@@ -136,9 +140,10 @@ export function resolveTurnTimeoutMs(context: MakersContext): number | undefined
 
 /**
  * User-facing message when an interactive chat turn exceeds its wall-clock
- * budget (`CHAT_TURN_TIMEOUT_MS` in chat.ts). Thrown as an AbortError so
- * `errorResponse` (JSON) and the SSE transport treat it as an abort while
- * still surfacing this descriptive text (P2-3).
+ * budget (`ALIVE_TURN_TIMEOUT_MS`, resolved by `resolveTurnTimeoutMs` — never
+ * a hard-coded chat constant). Thrown as an AbortError so `errorResponse`
+ * (JSON) and the SSE transport treat it as an abort while still surfacing this
+ * descriptive text (P2-3).
  */
 export const CHAT_TIMEOUT_MESSAGE = '这条请求跑太久了，请重新发一次。'
 
@@ -186,6 +191,12 @@ export interface DeliverFile {
   mime: string
   /** Decoded byte size. */
   size: number
+  /**
+   * Optional one-line note the agent wrote for the user (the `description`
+   * argument of `send_file_to_user`). Surfaced verbatim in the /chat file event
+   * and the `files` JSON field so the frontend can show why the file was sent.
+   */
+  description?: string
 }
 
 export interface StoreMessage {

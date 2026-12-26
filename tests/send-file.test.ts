@@ -130,6 +130,24 @@ describe('send_file_to_user tool', () => {
     assert.equal(result.isError, true)
     assert.match(result.content, /not found/)
   })
+
+  test('run passes the description through to the deliverFile intent (P2-3)', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/uploads/1234-photo.png': 'fake-png-bytes' })
+    injectBlobStoreForTesting(blob)
+    const context = makeContext({ store: makeMockStore(), env: {} })
+    const tools = buildTools({ context, conversationId: SELF_ID })
+    const result = await tools.run(
+      'send_file_to_user',
+      { key: 'uploads/1234-photo.png', description: '这是刚刚的截图。' },
+      undefined,
+    )
+    assert.equal(result.isError, undefined)
+    assert.ok(result.deliverFile, 'run returns a deliverFile intent')
+    assert.equal(result.deliverFile?.description, '这是刚刚的截图。')
+    // description is optional — omitted when not supplied.
+    const noDesc = await tools.run('send_file_to_user', { key: 'uploads/1234-photo.png' }, undefined)
+    assert.equal(noDesc.deliverFile?.description, undefined)
+  })
 })
 
 /* ------------------------------------------------------------------ */
@@ -212,6 +230,30 @@ describe('GET /file', () => {
     const res = await fileOnRequest(makeContext({ store: makeMockStore(), env: gatewayEnv() as Env, url: '/file' }))
     assert.equal(res.status, 400)
   })
+
+  test('sanitizes quotes / CR-LF in the Content-Disposition filename (P2-2, no header injection)', async () => {
+    // The AI can craft a blob key whose basename contains `"` and CR/LF via
+    // blob_write. Those are legal inside the key (normalizeBlobKey only rejects
+    // escaping/empty/`..`), but must never reach the Content-Disposition header.
+    const key = 'uploads/foo"bar\r\nx.txt'
+    const blob = makeMockBlobStore({ [`projects/eo-self/${key}`]: 'x' })
+    injectBlobStoreForTesting(blob)
+    const res = await fileOnRequest(makeContext({
+      store: makeMockStore(),
+      env: gatewayEnv() as Env,
+      url: `/file?key=${key}`,
+    }))
+    assert.equal(res.status, 200)
+    const disposition = res.headers.get('content-disposition') ?? ''
+    // No quote can escape the wrapper and no raw CR/LF (or other control char)
+    // may appear inside the header value.
+    assert.ok(!disposition.includes('\r'), 'no carriage return in Content-Disposition')
+    assert.ok(!disposition.includes('\n'), 'no line feed in Content-Disposition')
+    // The `"` inside the filename is replaced, leaving exactly the two wrappers.
+    const quoteCount = (disposition.match(/"/g) ?? []).length
+    assert.equal(quoteCount, 2, 'only the two quoting wrapper quotes remain')
+    assert.match(disposition, /filename="foo_barx\.txt"/)
+  })
 })
 
 /* ------------------------------------------------------------------ */
@@ -266,6 +308,43 @@ describe('/chat delivers send_file_to_user files', () => {
     assert.ok(bodyText.indexOf('"type":"file"') < bodyText.indexOf('data: [DONE]'))
   })
 
+  test('streaming: the file SSE event carries the description the agent wrote (P2-3)', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore({ 'projects/eo-self/uploads/1-report.png': 'pngdata' })
+    injectBlobStoreForTesting(blob)
+    const encoder = new TextEncoder()
+    let fetchCalls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      fetchCalls += 1
+      const stream = (chunks: unknown[]) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`))
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+            controller.close()
+          },
+        })
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (fetchCalls === 1) {
+        return stream([
+          {
+            choices: [{
+              delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'send_file_to_user', arguments: JSON.stringify({ key: 'uploads/1-report.png', description: '报告在这' }) } }] },
+            }],
+          },
+        ])
+      }
+      return stream([{ choices: [{ delta: { content: '发给你了。' } }] }])
+    })
+
+    const res = await chatOnRequest(makeContext({ store, env: gatewayEnv() as Env, body: { message: '发报告' } }))
+    assert.equal(res.status, 200)
+    const bodyText = await res.text()
+    assert.ok(bodyText.includes('"type":"file"'))
+    assert.ok(bodyText.includes('"description":"报告在这"'))
+  })
+
   test('non-streaming (stream:false): the JSON result carries a files field', async () => {
     const store = makeMockStore()
     const blob = makeMockBlobStore({ 'projects/eo-self/uploads/2-data.csv': 'a,b\n1,2' })
@@ -297,6 +376,32 @@ describe('/chat delivers send_file_to_user files', () => {
     assert.equal(file.name, '2-data.csv')
     assert.equal(file.mime, 'application/octet-stream')
     assert.equal(file.size, 'a,b\n1,2'.length)
+  })
+
+  test('non-streaming (stream:false): the files JSON field carries the description (P2-3)', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore({ 'projects/eo-self/uploads/2-data.csv': 'a,b\n1,2' })
+    injectBlobStoreForTesting(blob)
+    let calls = 0
+    mock.method(globalThis, 'fetch', async () => {
+      calls += 1
+      return new Response(
+        JSON.stringify(calls === 1
+          ? llmToolCallResponse('send_file_to_user', { key: 'uploads/2-data.csv', description: 'CSV 数据表' })
+          : llmTextResponse('csv 发给你了。')),
+        { status: 200 },
+      )
+    })
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '发csv', stream: false },
+    }))
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { ok: boolean; files?: Array<Record<string, unknown>> }
+    assert.equal(body.ok, true)
+    assert.equal(body.files?.[0]?.description, 'CSV 数据表')
   })
 
   test('heartbeat source: the JSON result carries a files field', async () => {

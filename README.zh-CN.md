@@ -13,7 +13,7 @@
 - **心跳（heartbeat，自由发挥）**——唯一的主入口。AI 自主决定：纯思考/写日记（零 sandbox 成本）、调 `workspace_*` 动项目（唯一会开沙箱的路径）、整理记忆，或只留一句话休息。**不是每次心跳都必须有产出**。
 - **对话（chat）**——`POST /chat`，默认 **SSE 流式输出**（打字机效果），与心跳共用同一份历史（`SELF_ID=eo-self`，私下的思考与和用户的对话是一体的）；同样携带**完整工具集**，既能聊天也能动手干活。
 - **图片输入（多模态）**——`/chat` 的 `images[]` 传 base64 `data:` URL；模型不支持视觉时自动重试一次并退化为纯文本。
-- **完整工具集（24 个内置 + MCP 可扩展）**——blob 持久化、diary 日记、chatlog 历史检索、workspace 沙箱项目、web 搜索/抓取/下载、dnd 免打扰、decline 拒绝，以及经 `ALIVE_MCP_SERVERS` 接入任意公共 MCP 服务器。
+- **完整工具集（30 个内置 + MCP 可扩展）**——blob 持久化、diary 日记、chatlog 历史检索、workspace 沙箱项目、browser 浏览器、web 搜索/抓取/下载、dnd 免打扰、decline 拒绝，以及经 `ALIVE_MCP_SERVERS` 接入任意公共 MCP 服务器。
 - **四层记忆**——store 上下文（auto-compact）、Blob 日记、`MEMORY.md`（AI 的"自我"）、JSONL 聊天记录归档（完整、append-only、永不 compact，含 DeepSeek 思考过程）。
 - **历史归档**——`GET /history` 读完整 chatlog 归档（即使上下文被压缩也全部可查），支持关键词检索。
 - **免打扰（DND）**——AI 自己设置静音窗口，屏蔽 user/heartbeat/timer 来源的来信，不回复但进上下文。

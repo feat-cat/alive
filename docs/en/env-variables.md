@@ -12,6 +12,7 @@
 | `ALIVE_AUTH_TOKEN` | No* | `context.env` (`authToken`) | Optional Bearer token. When set, `/chat`, `/file`, `/history`, `/stop` require `Authorization: Bearer <token>` (exact, case-sensitive comparison; note: not timing-safe). **Required for any public deployment.** |
 | `ALIVE_LLM_EXTRA` | No | `context.env` (`parseLlmExtraEnv`) | Optional **raw JSON object** string whose top-level properties are merged (highest priority) into every LLM request body sent to the AI Gateway. Only keys on a **sampling whitelist** override the fixed defaults (`temperature`, `max_tokens`, `top_p`, `reasoning_effort`, `thinking`, `seed`, `presence_penalty`, `frequency_penalty`); structural fields (`model`, `stream`, `messages`, `tools`) are never overridable. alive does NOT parse/validate the content — it only passes through whitelisted keys. Invalid JSON is ignored silently. |
 | `ALIVE_MAX_TOOLS` | No | `context.env` (`resolveMaxTools`) | Max tools executed per LLM round, **shared by chat and heartbeat**. A positive integer → that value (**clamped to 8** as a hard ceiling); `0` → **tools disabled** (no tool definitions are sent to the model, an equivalent of a pure-text conversation); unset/invalid/negative → the default `MAX_TOOLS_PER_TURN` (4). |
+| `ALIVE_TURN_TIMEOUT_MS` | No | `context.env` (`resolveTurnTimeoutMs`) | Whole-turn wall-clock budget in ms, **shared by chat and heartbeat**. A positive integer → that many ms bound the entire turn (LLM rounds + tool execution + sandbox commands); `0` → **unlimited** (no wall-clock abort is armed; only `ALIVE_MAX_TOOLS` and the platform ~30min ceiling bound the turn); unset/invalid/negative → the default `PLAY_TURN_TIMEOUT_MS` (100s). |
 | `ALIVE_DND_SOURCES` | No | `context.env` (`resolveDndSources`) | Comma-separated list of sources the AI may block via `dnd_set` (default `user,heartbeat,timer`). A `none` marker anywhere disables DND entirely (no `dnd_set`/`dnd_clear`/`dnd_get` tools are registered). Custom sources (e.g. `mail`) are allowed. The decision always keys on the request body's `source` field. |
 
 > *`ALIVE_AUTH_TOKEN` is marked "No" in the table, but it's **mandatory for public deployments** — otherwise anonymous callers can both read the agent's private thinking and the full archive, and POST `{ "source": "heartbeat" }` to trigger billed LLM turns.
@@ -41,7 +42,7 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 - **Default tool-name prefix** = the URL hostname: the `timer_create` tool of `https://<mcp-server>` is injected as `<mcp-server>_timer_create`.
 - **Custom short prefix**: write `name:https://…` before the URL, only letters/digits/`_`/`-` allowed (lowercased). `sched:https://<mcp-server>` → `sched_timer_create`.
 - **`#token`**: append `#token` after the URL to send `Authorization: Bearer <token>` on every request (for authenticated servers like alive-timekit-mcp).
-- **https only** (plain http is skipped, SSRF protection); invalid/unreachable servers are skipped and **never block** the 24 built-in tools.
+- **https only** (plain http is skipped, SSRF protection); invalid/unreachable servers are skipped and **never block** the 30 built-in tools.
 - Example:
   ```
   ALIVE_MCP_SERVERS=sched:https://<mcp-server>#secret,https://b.example.com/mcp#secret
@@ -82,6 +83,21 @@ Examples:
 ALIVE_MAX_TOOLS=8      # up to 8 tools per round (clamped ceiling)
 ALIVE_MAX_TOOLS=0      # disable all tools (pure-text conversation)
 ALIVE_MAX_TOOLS=2      # up to 2 tools per round, more sparing
+```
+
+## ALIVE_TURN_TIMEOUT_MS in detail
+
+`resolveTurnTimeoutMs` (`_shared.ts`) reads it (only from `context.env`) to control the **whole-turn wall-clock budget** — the LLM rounds plus tool execution of one full turn, **shared by chat and heartbeat** (both the JSON and streaming chat paths in `chat.ts`, plus `heartbeat.ts`, go through the same `resolveTurnTimeoutMs`). On expiry the internal turn signal aborts and chat surfaces "这条请求跑太久了，请重新发一次。"
+
+- **Positive unsigned integer** → that many ms bound the entire turn.
+- **`0`** → **unlimited**: no wall-clock abort is armed; the turn is bounded only by the per-round tool budget (`ALIVE_MAX_TOOLS`) and the platform's own ~30-minute ceiling.
+- **Unset / empty / whitespace / non-integer / negative** → the default `PLAY_TURN_TIMEOUT_MS` (100s), keeping the heartbeat/chat budget even without explicit configuration. Only a pure unsigned integer is accepted (`"3"`, `"007"`, `"120000"` are valid; `"-1"`, `"4.5"`, `"abc"` fall back to the default). Leading/trailing whitespace is trimmed first, so `' 30000'` is equivalent to `'30000'`.
+
+Examples:
+```
+ALIVE_TURN_TIMEOUT_MS=60000   # bound every chat/heartbeat turn to 60s
+ALIVE_TURN_TIMEOUT_MS=0       # unlimited (no wall-clock abort)
+ALIVE_TURN_TIMEOUT_MS=         # (unset) default 100s
 ```
 
 ## How to configure

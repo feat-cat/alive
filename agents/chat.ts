@@ -162,14 +162,14 @@ const UPLOAD_DIR = 'uploads'
 const CHAT_MODE_SYSTEM = (): string => prompt('CHAT_MODE')
 
 /**
- * Wall-clock budget for ONE interactive chat turn (P2-3). Chat has no
- * heartbeat-style 100s deadline today, so a tool-heavy loop could run many
- * minutes under only the request AbortSignal. 120s keeps an interactive session
- * generous while still bounding spend — heartbeat reserves 100s for autonomous
- * turns; chat is user-facing so it gets a slightly larger share and the user
- * can always stop earlier with /stop or a disconnect.
+ * Wall-clock budget for ONE interactive chat turn is configured by
+ * `ALIVE_TURN_TIMEOUT_MS` (resolved by `resolveTurnTimeoutMs`, shared with
+ * heartbeat): a positive integer bounds the whole turn; `0` means UNLIMITED — no
+ * wall-clock abort is armed and only the tool-count budget + the platform ceiling
+ * bound it; unset/invalid falls back to the default `PLAY_TURN_TIMEOUT_MS` (100s)
+ * so an unconfigured deployment still bounds spend. Tests inject a tiny
+ * `timeoutMs` seam to exercise the expiry path.
  */
-const CHAT_TURN_TIMEOUT_MS = 120_000
 
 /**
  * User-message merge window (feature ①): a new message B is only considered a
@@ -240,14 +240,15 @@ export function detectMessageMerge(
  * "这条请求跑太久了" error instead of a silent client-style abort. Both signals
  * are listened to, so the request `signal` keeps passing through unchanged.
  *
- * `timeoutMs` is an injectable test seam (defaults to CHAT_TURN_TIMEOUT_MS).
- * Pass `undefined` (from `resolveTurnTimeoutMs` when ALIVE_TURN_TIMEOUT_MS is
- * unset/0/invalid) for an UNLIMITED wall-clock budget: no timer is armed, so
- * `expired()` stays false forever and only the external signal aborts.
+ * `timeoutMs` is an injectable test seam. Pass `undefined` (from
+ * `resolveTurnTimeoutMs` when ALIVE_TURN_TIMEOUT_MS is unset/0/invalid) for an
+ * UNLIMITED wall-clock budget: no timer is armed, so `expired()` stays false
+ * forever and only the external signal aborts. There is intentionally NO default
+ * value — a `timeoutMs` of `undefined` means unlimited, never a silent fallback.
  */
-function createTurnBudget(
+export function createTurnBudget(
   external: AbortSignal | undefined,
-  timeoutMs: number | undefined = CHAT_TURN_TIMEOUT_MS,
+  timeoutMs: number | undefined,
 ): {
   signal: AbortSignal
   expired: () => boolean
@@ -295,9 +296,10 @@ export interface ChatTurnOptions {
   conversationId?: string
   signal?: AbortSignal
   /**
-   * Wall-clock budget for one turn in ms; defaults to `CHAT_TURN_TIMEOUT_MS`.
-   * Internal/test seam — the endpoint never sets it, but callers may tighten
-   * the budget (or tests inject a tiny value to exercise the timeout path).
+   * Wall-clock budget for one turn in ms. Internal/test seam — the endpoint
+   * never sets it (the real budget comes from `ALIVE_TURN_TIMEOUT_MS`). When
+   * passed, it TAKES PRIORITY over the env budget so tests can inject a tiny
+   * value to exercise the expiry path deterministically.
    */
   timeoutMs?: number
 }
@@ -383,12 +385,12 @@ export async function runChat(
   // Wall-clock budget for the whole turn (P2-3): independent of the client's
   // request signal so a tool-heavy loop cannot run forever; the timeout aborts
   // the internal signal and surfaces CHAT_TIMEOUT_MESSAGE instead of a silent
-  // client-style abort. `ALIVE_TURN_TIMEOUT_MS` sets the budget; a positive
-  // value bounds the whole turn, while unset/0/invalid means UNLIMITED (no
-  // wall-clock abort — only the tool-count budget and the platform ceiling
-  // bound it). The `timeoutMs` option is a test-only seam that applies only
-  // when the env is unlimited.
-  const budgetMs = resolveTurnTimeoutMs(context) ?? timeoutMs
+  // client-style abort. `ALIVE_TURN_TIMEOUT_MS` sets the budget: a positive
+  // value bounds the whole turn, `0` means UNLIMITED (no wall-clock abort —
+  // only the tool-count budget and the platform ceiling bound it), and unset/
+  // invalid falls back to the default `PLAY_TURN_TIMEOUT_MS` (100s). An
+  // explicitly passed `timeoutMs` (test-only seam) takes priority over the env.
+  const budgetMs = timeoutMs ?? resolveTurnTimeoutMs(context)
   const budget = createTurnBudget(signal, budgetMs)
   const tools = await buildToolsAsync({
     context,
@@ -604,9 +606,9 @@ async function* chatStreamGenerator(
   // request signal so a tool-heavy streaming loop cannot run forever; on
   // expiry the descriptive CHAT_TIMEOUT_MESSAGE error replaces a silent abort.
   // `ALIVE_TURN_TIMEOUT_MS` sets the budget (positive bounds the whole turn;
-  // unset/0/invalid = UNLIMITED). The `timeoutMs` option is a test-only seam
-  // that applies only when the env is unlimited.
-  const budgetMs = resolveTurnTimeoutMs(context) ?? timeoutMs
+  // unset/invalid falls back to PLAY_TURN_TIMEOUT_MS; 0 = UNLIMITED). An
+  // explicitly passed `timeoutMs` (test-only seam) takes priority over the env.
+  const budgetMs = timeoutMs ?? resolveTurnTimeoutMs(context)
   const budget = createTurnBudget(signal, budgetMs)
   const tools = await buildToolsAsync({
     context,
@@ -652,7 +654,8 @@ function abortError(): Error {
 /**
  * Emit a `file` SSE event per delivered blob file (in call order), just before
  * [DONE]. Each carries the download URL (`/file?key=…`) the frontend hits to
- * fetch / inline the file, plus the key/name/mime/size the deliver carried.
+ * fetch / inline the file, plus the key/name/mime/size the deliver carried and,
+ * when the agent supplied one, the `description` note (P2-3).
  */
 function* emitDeliverFiles(files: DeliverFile[]): Generator<string> {
   for (const file of files) {
@@ -662,6 +665,7 @@ function* emitDeliverFiles(files: DeliverFile[]): Generator<string> {
       name: file.name,
       mime: file.mime,
       size: file.size,
+      ...(file.description ? { description: file.description } : {}),
       url: `/file?key=${encodeURIComponent(file.key)}`,
     })
   }

@@ -13,7 +13,7 @@
 - **Heartbeat (free-form)** — the only main entry point. The AI decides on its own: pure thinking / journaling (zero sandbox cost), calling `workspace_*` to work on a project (the only path that opens a sandbox), organizing its memory, or resting with a single line. **Not every heartbeat must produce output.**
 - **Chat** — `POST /chat`, **SSE streaming by default** (typewriter effect), sharing one history with the heartbeat (`SELF_ID=eo-self` — private thoughts and user conversations live as one); it also carries the **full tool registry**, so it can both chat and get things done.
 - **Image input (multimodal)** — pass base64 `data:` URLs in `/chat`'s `images[]`; when the model lacks vision it retries once and degrades to text-only.
-- **Full tool registry (24 built-in + MCP-extensible)** — blob persistence, diary, chatlog history search, workspace sandbox, web search/fetch/download, DND do-not-disturb, decline, plus any public MCP server via `ALIVE_MCP_SERVERS`.
+- **Full tool registry (30 built-in + MCP-extensible)** — blob persistence, diary, chatlog history search, workspace sandbox, web search/fetch/download, DND do-not-disturb, decline, plus any public MCP server via `ALIVE_MCP_SERVERS`.
 - **Four-tier memory** — store context (auto-compact), Blob diary, `MEMORY.md` (the AI's "self"), JSONL chatlog archive (complete, append-only, never compacted, including DeepSeek reasoning).
 - **History archive** — `GET /history` reads the complete chatlog archive (fully queryable even after compaction), with keyword search.
 - **Do-not-disturb (DND)** — the AI sets its own silent windows, blocking user/heartbeat/timer sources; blocked messages still enter context.

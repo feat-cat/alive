@@ -12,6 +12,7 @@
 | `ALIVE_AUTH_TOKEN` | 否* | `context.env`（`authToken`） | 可选 Bearer Token。设置后 `/chat`、`/file`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`（精确、大小写敏感比较，注意非 timing-safe）。**公开部署必须设置**。 |
 | `ALIVE_LLM_EXTRA` | 否 | `context.env`（`parseLlmExtraEnv`） | 可选**原始 JSON 对象字符串**，其顶层属性会以**最高优先级**合并进每次发给 AI 网关的 LLM 请求 body。**只有采样参数白名单**上的键能覆盖固定默认（`temperature`、`max_tokens`、`top_p`、`reasoning_effort`、`thinking`、`seed`、`presence_penalty`、`frequency_penalty`）；结构性字段（`model`、`stream`、`messages`、`tools`）永不可被覆盖。alive **不解析/校验/理解**内容，只透传白名单内的键；非法 JSON 静默忽略。 |
 | `ALIVE_MAX_TOOLS` | 否 | `context.env`（`resolveMaxTools`） | 每轮最多执行的工具数，**聊天和心跳统一生效**。正整数 → 用该值（**上限保护：clamp 到 8**）；`0` → **禁用所有工具**（不向模型提供任何工具定义，等价纯文本对话）；未设置/非法/负数 → 默认 4。 |
+| `ALIVE_TURN_TIMEOUT_MS` | 否 | `context.env`（`resolveTurnTimeoutMs`） | 整回合墙钟预算（ms），**聊天和心跳统一生效**。正整数 → 该毫秒数约束整个回合（LLM 轮次 + 工具执行 + 沙箱命令）；`0` → **无限制**（不 arm 墙钟 abort，仅受 `ALIVE_MAX_TOOLS` 与平台 ~30min 上限约束）；未设置/空/空白/非整数/负数 → 默认 `PLAY_TURN_TIMEOUT_MS`（100s）。超时后内部回合信号被 abort，chat 以"这条请求跑太久了，请重新发一次。"结束。 |
 
 > *`ALIVE_AUTH_TOKEN` 在表格里标记"否"，但**公开部署必设**——否则匿名者既能读 agent 的私密思考与全部归档，也能 POST `{ "source": "heartbeat" }` 触发付费 LLM 回合。
 
@@ -40,7 +41,7 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 - **默认工具名前缀** = URL 主机名：`https://<mcp-server>` 的工具 `timer_create` 注入为 `<mcp-server>_timer_create`。
 - **自定义短前缀**：在 URL 前写 `name:https://…`，只允许字母/数字/`_`/`-`（会小写化）。`sched:https://<mcp-server>` → `sched_timer_create`。
 - **`#token`**：URL 后追加 `#token`，每次请求发送 `Authorization: Bearer <token>`（alive-timekit-mcp 等需要鉴权的服务器）。
-- **只接受 https**（明文 http 被跳过，SSRF 防护）；无效/连不上的服务器被跳过，**绝不阻塞**内置的 24 个工具。
+- **只接受 https**（明文 http 被跳过，SSRF 防护）；无效/连不上的服务器被跳过，**绝不阻塞**内置的 30 个工具。
 - 示例：
   ```
   ALIVE_MCP_SERVERS=sched:https://<mcp-server>#secret,https://b.example.com/mcp#secret
@@ -73,6 +74,21 @@ ALIVE_LLM_EXTRA={"temperature":0.2,"max_tokens":2000,"top_p":0.9}
 ALIVE_MAX_TOOLS=8      # 每轮最多 8 个工具（钳制上限）
 ALIVE_MAX_TOOLS=0      # 禁用所有工具（纯文本对话）
 ALIVE_MAX_TOOLS=2      # 每轮最多 2 个工具，更省
+```
+
+## ALIVE_TURN_TIMEOUT_MS 详解
+
+`resolveTurnTimeoutMs`（`_shared.ts`）只从 `context.env` 读取；它控制**整个回合的墙钟预算**——一轮回合里的 LLM 轮次 + 工具执行总时长，**聊天和心跳统一生效**（`chat.ts` 的 JSON/流式路径和 `heartbeat.ts` 都走同一个 `resolveTurnTimeoutMs`）。超时后内部回合信号被 abort，chat 以"这条请求跑太久了，请重新发一次。"结束。
+
+- **正整数** → 该毫秒数约束整个回合（LLM 轮次 + 工具执行 + 沙箱命令）。
+- **`0`** → **无限制**：不 arm 任何墙钟 abort；回合只受每轮工具数预算（`ALIVE_MAX_TOOLS`）与平台自身 ~30 分钟上限约束。
+- **未设置 / 空 / 空白 / 非整数 / 负数** → 回退默认 `PLAY_TURN_TIMEOUT_MS`（100s），即使不显式配置也保留心跳/聊天的墙钟预算。只认纯无符号整数（`"3"`、`"007"`、`"120000"` 合法；`"-1"`、`"4.5"`、`"abc"` 非法回退）。
+
+示例：
+```
+ALIVE_TURN_TIMEOUT_MS=60000   # 约束每个聊天/心跳回合到 60s
+ALIVE_TURN_TIMEOUT_MS=0       # 无限制（不 arm 墙钟 abort）
+ALIVE_TURN_TIMEOUT_MS=        # （未设置）默认 100s
 ```
 
 ## 怎么配置

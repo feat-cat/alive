@@ -61,7 +61,9 @@ import { snapshotWorkspaceToBlob, workspaceRoot } from './_workspace-tools.ts'
  * Tool-call budget for one heartbeat. Loose enough for a real working step
  * (e.g. a small sandbox project), still smaller than interactive chat because
  * no one is watching — the persona reminds it to be sparing on heartbeats.
- * The whole turn is also bounded by PLAY_TURN_TIMEOUT_MS so sandbox time stays short.
+ * The whole turn is also bounded by a wall-clock budget so sandbox time stays
+ * short: `ALIVE_TURN_TIMEOUT_MS` if set (0 = unlimited), else the default
+ * `PLAY_TURN_TIMEOUT_MS` (100s).
  */
 export const HEARTBEAT_MAX_TURNS = 16
 

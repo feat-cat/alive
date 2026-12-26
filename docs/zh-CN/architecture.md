@@ -91,7 +91,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 
 `_mcp.ts` 实现 MCP（Model Context Protocol）Streamable HTTP 客户端（协议版本 2025-03-26），让 agent 能触达**任意公共 HTTP MCP 服务器**并把它的工具注入工具表——工具面"无限可扩展"。
 
-- **配置**：`ALIVE_MCP_SERVERS`（逗号分隔的服务器 root URL）。支持自定义工具名前缀 `name:https://…`（前缀限字母数字 `_` `-`，会小写化；默认用 URL 主机名）和 URL 后的 `#token`（每次请求发送 `Authorization: Bearer <token>`，用于 alive-timekit-mcp 这类需要鉴权的服务器）。**只接受 https**（SSRF 防护：明文 http 直接跳过）；连不上的服务器被跳过并记录日志，**绝不阻塞**内置的 24 个工具（best-effort）。
+- **配置**：`ALIVE_MCP_SERVERS`（逗号分隔的服务器 root URL）。支持自定义工具名前缀 `name:https://…`（前缀限字母数字 `_` `-`，会小写化；默认用 URL 主机名）和 URL 后的 `#token`（每次请求发送 `Authorization: Bearer <token>`，用于 alive-timekit-mcp 这类需要鉴权的服务器）。**只接受 https**（SSRF 防护：明文 http 直接跳过）；连不上的服务器被跳过并记录日志，**绝不阻塞**内置的 30 个工具（best-effort）。
 - **接入流程**：`initialize`（捕获 `Mcp-Session-Id`）→ `notifications/initialized`（fire-and-forget，失败忽略）→ `tools/list`。每次请求 15s 超时（`MCP_DEFAULT_TIMEOUT_MS`）。客户端按实例缓存（`mcpClientCache`），同一实例内不重复握手；并发发现同一 URL 时去重（`mcpInFlight`）。
 - **工具注入**：每台服务器的每个工具命名为 `<name>_<tool>`（如 `sched_timer_create`），**不可能遮蔽内置工具**；即使某服务器恰好也叫 `web_search`，它也只变成 `<server>_web_search`。`tools/call` 失败以 `{ content, isError: true }` 返回，从不抛出。工具结果截断到 `MCP_TOOL_RESULT_MAX=4000` 字符。
 
@@ -113,7 +113,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 
 所有模型循环都是有界的（"平台规则 #10：循环必须有上限"）：
 
-- **`chatCompletion`（阻塞路径）**：`maxTurns`（heartbeat=16，chat=32，compact=1），每次网关请求 90s 超时（`LLM_TIMEOUT_MS`），瞬态失败自动重试（429/5xx/网络，最多 3 次重试 + 2s/5s/10s 退避或 `Retry-After`）；每轮最多执行 `MAX_TOOLS_PER_TURN=4` 个工具（4 是上限不是目标——人格提示告诉 AI 通常 1 个就够），第 5 个及之后被截断并追加一条 system 注记；工具结果回填有累计预算 `TOOL_RESULT_CONTEXT_BUDGET=32K`（超限后提前收尾，不再请求网关）；最后一轮收起工具，逼模型用文字收尾。chat 额外有独立于请求 signal 的 120s 墙钟预算（`CHAT_TURN_TIMEOUT_MS`），超时以"这条请求跑太久了，请重新发一次。"结束。
+- **`chatCompletion`（阻塞路径）**：`maxTurns`（heartbeat=16，chat=32，compact=1），每次网关请求 90s 超时（`LLM_TIMEOUT_MS`），瞬态失败自动重试（429/5xx/网络，最多 3 次重试 + 2s/5s/10s 退避或 `Retry-After`）；每轮最多执行 `MAX_TOOLS_PER_TURN=4` 个工具（4 是上限不是目标——人格提示告诉 AI 通常 1 个就够），第 5 个及之后被截断并追加一条 system 注记；工具结果回填有累计预算 `TOOL_RESULT_CONTEXT_BUDGET=32K`（超限后提前收尾，不再请求网关）；最后一轮收起工具，逼模型用文字收尾。chat 额外有独立于请求 signal 的墙钟预算（`ALIVE_TURN_TIMEOUT_MS`，与心跳共享，未设置/非法回退默认 `PLAY_TURN_TIMEOUT_MS` 100s，`0`=无限制），超时以"这条请求跑太久了，请重新发一次。"结束。
 - **`streamChatCompletion`（流式路径）**：同样有界。工具轮不退化：`tool_call` / `tool_result` 以 SSE 事件全程打字机推进，结果回填后下一轮继续流式，最终回复一直是 `"streamed": true` 的 `ai_response`。
 - **出站消息归一化（`normalizeOutboundMessage`）**：DeepSeek V4 网关的严格 serde 要求非 system 消息带 `name` 字段、`tool_calls` 用 OpenAI 标准包装——发扁平结构会 400（`messages[i]: missing field name`）。tools 也包装为 `{ type: 'function', function: { name, description, parameters } }`，`parameters` 为完整 JSON Schema（`{ type: 'object', properties, required }`，全部键必填）。这个归一化只发生在发送时，内部注册表与消息保持扁平。
 

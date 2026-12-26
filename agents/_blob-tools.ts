@@ -486,6 +486,7 @@ export async function sendFileToUserTool(
   }
   const read = await readBlobBytes(context, conversationId, normalized)
   if (read === null) return { content: `Blob key '${key}' not found.`, isError: true }
+  const description = typeof args.description === 'string' ? args.description.trim() : ''
   return {
     content: `已准备发送文件「${fileNameFromKey(normalized)}」给用户。`,
     deliverFile: {
@@ -493,6 +494,7 @@ export async function sendFileToUserTool(
       name: fileNameFromKey(normalized),
       mime: downloadMimeFromKey(normalized),
       size: read.size,
+      ...(description ? { description } : {}),
     },
   }
 }

@@ -52,7 +52,10 @@ export async function onRequest(context: any): Promise<Response> {
     const read = await readBlobBytes(ctx, conversationId, normalized)
     if (read === null) return jsonError(404, 'file not found')
     const mime = downloadMimeFromKey(normalized)
-    const name = fileNameFromKey(normalized)
+    // The basename can legally contain characters that are dangerous in a header
+    // value (`"`, CR, LF, control chars) when an AI crafts a blob key. Sanitize
+    // the filename so Content-Disposition can never inject/smuggle a header.
+    const name = sanitizeDispositionName(fileNameFromKey(normalized))
     const inline = mime.startsWith('image/')
     const disposition = inline
       ? `inline; filename="${name}"`
@@ -79,6 +82,22 @@ export async function onRequest(context: any): Promise<Response> {
 /** True when a blob key must never be served to the user (privacy). */
 function isUndeliverableKey(key: string): boolean {
   return key.startsWith('memory/') || isInternalBlobKey(key)
+}
+
+/**
+ * Strip characters that are dangerous inside a quoted `Content-Disposition`
+ * `filename=` value (P2-2). The filename comes from the blob key's basename,
+ * which the AI may craft to include `"`, `\r`, `\n` or other control characters
+ * (a `"` would break out of the quoted string; a CR/LF could inject extra
+ * headers). Replacing them with `_` (and removing control chars) keeps the
+ * download name readable while guaranteeing a single, safe header value.
+ */
+function sanitizeDispositionName(name: string): string {
+  // Strip C0/C1 control chars, then neutralise any remaining `"` or backslash so
+  // the value stays inside the quoted token (the backslash would otherwise act as
+  // an escape and could smuggle a quote through).
+  const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+  return cleaned.replace(/["\\]/g, '_')
 }
 
 /** A small JSON error response with CORS (mirrors _shared.jsonError). */

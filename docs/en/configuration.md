@@ -82,7 +82,7 @@ edgeone makers deploy
 ```
 
 - Each server's tools are injected as `<name>_<tool>` (`sched:…` → `sched_timer_create`), **never shadowing** built-in tools.
-- https only; unreachable servers are skipped and don't block the 24 built-in tools. 15s timeout per request.
+- https only; unreachable servers are skipped and don't block the 30 built-in tools. 15s timeout per request.
 - Tool results are truncated to 4000 characters.
 
 ## 6. Deploying to EdgeOne Makers
