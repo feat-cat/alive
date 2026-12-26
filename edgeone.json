@@ -1,6 +1,7 @@
 {
   "installCommand": "npm install",
   "buildCommand": "npm run build:makers",
+  "outputDirectory": "public",
   "nodeVersion": "24",
   "agents": {
     "framework": "openai-sdk",
