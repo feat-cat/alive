@@ -1132,6 +1132,71 @@ describe('POST /chat', () => {
     assert.match(String(last?.content), /blob key `uploads\//)
   })
 
+  test('only-file upload: the model receives the FILE_REFERENCE text, not a hardcoded prefix', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify(llmTextResponse('收到了。')), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    // No `message` at all: the user only attached a file.
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        files: [{ name: 'notes.md', type: 'text/markdown', data: `data:text/markdown;base64,${btoa('# Title')}` }],
+        stream: false,
+      },
+    }))
+    assert.equal(res.status, 200)
+
+    const last = (bodies[0]?.messages as Array<{ role: string; content: unknown }>).at(-1)
+    const content = String(last?.content)
+    // Only-file: the model sees just the file reference line — no "（用户发送了文件）" placeholder.
+    assert.ok(!content.includes('（用户发送了文件）'), 'no hardcoded 兜底 prefix for a message-less file upload')
+    assert.match(content, /用户发送了文件「notes\.md」/)
+    assert.match(content, /类型 text\/markdown/)
+    assert.match(content, /blob key `uploads\//)
+    assert.ok(!content.includes('\n'), 'a single bare file yields exactly one reference line')
+  })
+
+  test('file upload with a message: user words come first, then the FILE_REFERENCE line', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify(llmTextResponse('好。')), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        message: '帮我看看这个',
+        files: [{ name: 'a.txt', type: 'text/plain', data: 'data:text/plain;base64,QQ==' }],
+        stream: false,
+      },
+    }))
+    assert.equal(res.status, 200)
+
+    const last = (bodies[0]?.messages as Array<{ role: string; content: unknown }>).at(-1)
+    const content = String(last?.content)
+    assert.ok(content.startsWith('帮我看看这个\n'), 'user message leads the file-user content')
+    assert.match(content, /用户发送了文件「a\.txt」/)
+    assert.match(content, /blob key `uploads\//)
+  })
+
   test('M1: rejects sending images and files together (no orphaned blob, clear error)', async () => {
     const store = makeMockStore()
     const blob = makeMockBlobStore()

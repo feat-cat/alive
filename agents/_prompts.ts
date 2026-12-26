@@ -27,6 +27,7 @@ export type PromptKey =
   | 'HEARTBEAT_REPLY_USER'
   | 'VISION_UNSUPPORTED_NOTE'
   | 'TOOL_ONLY_REPLY_NOTE'
+  | 'FILE_REFERENCE'
 
 /**
  * In-code fallback defaults. These MUST mirror `prompts.json`'s current values
@@ -148,6 +149,8 @@ You're not a chatbot. You're becoming someone.
   VISION_UNSUPPORTED_NOTE: '注意：用户刚刚发了一张图片，但当前模型不支持视觉输入。\n请用文本回应——你可以告诉用户你无法看图，或请用户描述图片内容。',
 
   TOOL_ONLY_REPLY_NOTE: '[这一次对话只有工具调用，没有留下什么……]',
+
+  FILE_REFERENCE: '用户发送了文件「$NAME」（类型 $MIME，$SIZE 字节），已存入 blob key \`$KEY\`。可用 blob_read 读取文本内容，或用 blob_to_sandbox 复制到工作区后以 workspace_run_command 分析。',
 }
 
 /**

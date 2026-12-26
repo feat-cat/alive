@@ -27,6 +27,7 @@ describe('prompt()', () => {
       'HEARTBEAT_REPLY_USER',
       'VISION_UNSUPPORTED_NOTE',
       'TOOL_ONLY_REPLY_NOTE',
+      'FILE_REFERENCE',
     ] as const
     for (const key of keys) {
       const value = prompt(key)

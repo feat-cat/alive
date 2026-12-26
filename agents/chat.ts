@@ -72,7 +72,7 @@ import {
   type ToolRunRecord,
 } from './_llm.ts'
 import { buildPersona, humanNowText, readTimeZone } from './_persona.ts'
-import { prompt } from './_prompts.ts'
+import { prompt, replacePrompt } from './_prompts.ts'
 import {
   appendChatlogRecord,
   clampMemoryForContext,
@@ -1129,15 +1129,21 @@ function buildUserContent(message: string, images: string[], files: UploadedFile
   }
   if (files.length > 0) {
     const lines = files.map((file) => formatFileReference(file))
-    const header = message.trim() ? message.trim() : '（用户发送了文件）'
-    return `${header}\n${lines.join('\n')}`
+    return message.trim()
+      ? `${message.trim()}\n${lines.join('\n')}`
+      : lines.join('\n')
   }
   return message
 }
 
 /** One model-visible line describing a stored user upload. */
 function formatFileReference(file: UploadedFile): string {
-  return `用户发送了文件「${file.name}」（类型 ${file.mime}，${file.size} 字节），已存入 blob key \`${file.key}\`。可用 blob_read 读取文本内容，或用 blob_to_sandbox 复制到工作区后以 workspace_run_command 分析。`
+  return replacePrompt(prompt('FILE_REFERENCE'), {
+    NAME: file.name,
+    MIME: file.mime,
+    SIZE: String(file.size),
+    KEY: file.key,
+  })
 }
 
 /**
