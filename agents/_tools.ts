@@ -36,6 +36,13 @@ import {
   workspaceRoot,
   writeWorkspaceFile,
 } from './_workspace-tools.ts'
+import {
+  browserClickTool,
+  browserEvaluateTool,
+  browserFetchTool,
+  browserScreenshotTool,
+  browserTypeTool,
+} from './_browser-tools.ts'
 import { executeWebDownload, executeWebFetch, executeWebSearch } from './_web.ts'
 import { buildMcpTools, cachedMcpClients, discoverMcpClients } from './_mcp.ts'
 import { applyDndClear, applyDndGet, applyDndSet, dndDisabled, resolveDndSources } from './_dnd.ts'
@@ -517,6 +524,56 @@ const WORKSPACE_TOOLS: Array<{
   },
 ]
 
+/**
+ * Browser tools: the EdgeOne-native real-Chromium surface
+ * (`context.sandbox.browser`), which `web_fetch` cannot replace (JS rendering,
+ * screenshots, clicks, typing, in-page evaluation). Gated on the sandbox
+ * exposing a `browser`; when it does not, each tool degrades to a clear error.
+ */
+const BROWSER_TOOLS: Array<{
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  run: (tc: ToolContext, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }>
+}> = [
+  {
+    name: 'browser_fetch',
+    description: '用真实浏览器（Chromium）打开一个 URL，等待 JS 渲染后返回页面元信息（标题/URL）+ 渲染后的 HTML（截断到前 4K 字符）。适合需要 JS 执行后的页面内容（SPA、动态加载）；静态页面用 web_fetch 更省。',
+    parameters: { url: stringSchema('要打开的 http(s) URL（必填）') },
+    run: (tc, args) => browserFetchTool(tc.context, args),
+  },
+  {
+    name: 'browser_screenshot',
+    description: '对当前页面（或给定 url 打开后）截图。若平台返回 base64 图片，会存成 PNG blob（screenshots/<时间戳>.png）并返回 key，可用 blob_read key=… asMedia:true 调取看图。fullPage:true 截整页。',
+    parameters: {
+      url: optionalString('要打开并截图的 URL（可选；不传则截当前页面）'),
+      fullPage: { type: 'boolean', description: 'Optional; true 截整页，默认只截当前视口' },
+    },
+    run: (tc, args) => browserScreenshotTool(tc.context, tc.conversationId, args),
+  },
+  {
+    name: 'browser_click',
+    description: '在当前页面上用 CSS 选择器点击一个元素（常用于网页交互，如点按钮/链接）。',
+    parameters: { selector: stringSchema('要点击元素的 CSS 选择器（必填）') },
+    run: (tc, args) => browserClickTool(tc.context, args),
+  },
+  {
+    name: 'browser_type',
+    description: '在当前页面上用 CSS 选择器定位输入框并输入文本。',
+    parameters: {
+      selector: stringSchema('目标输入框的 CSS 选择器（必填）'),
+      text: stringSchema('要输入的文本（必填）'),
+    },
+    run: (tc, args) => browserTypeTool(tc.context, args),
+  },
+  {
+    name: 'browser_evaluate',
+    description: '在当前页面上下文执行一段 JavaScript 并返回其结果（结果会截断到前 4K 字符）。可用于读取页面状态、获取 DOM 数据、触发事件等。',
+    parameters: { script: stringSchema('要在页面里执行的 JavaScript（必填）') },
+    run: (tc, args) => browserEvaluateTool(tc.context, args),
+  },
+]
+
 const SEARCH_TOOL: { name: string; description: string; parameters: Record<string, unknown>; run: (tc: ToolContext, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }> } = {
   name: 'web_search',
   description: 'Search the web via AnySearch (anonymous, no API key needed). Returns titled result snippets. 时间过滤：time_range（day/week/month/year）与 start_date/end_date 互斥，只能二选一；不传则不限定时间。',
@@ -583,6 +640,7 @@ export function buildTools(tc: ToolContext): ToolRegistry {
   const entries: ToolEntry[] = [
     ...BLOB_TOOLS,
     ...WORKSPACE_TOOLS,
+    ...BROWSER_TOOLS,
     ...DIARY_TOOLS,
     ...buildDndTools(tc.context),
     ...CHATLOG_TOOLS,

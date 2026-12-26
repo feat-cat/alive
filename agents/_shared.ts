@@ -215,6 +215,28 @@ export interface SandboxCommandResult {
   exitCode: number
 }
 
+/**
+ * The EdgeOne Makers platform's native browser automation surface
+ * (`context.sandbox.browser`). Based on a real Chromium + Playwright/CDP; the
+ * flat tool names the LLM sees (`browser_fetch` / `browser_screenshot` /
+ * `browser_click` / `browser_type` / `browser_evaluate`) each delegate to the
+ * corresponding atomic method on this object. Optional because the sandbox may
+ * not expose a browser in every runtime; the browser tools must then degrade to
+ * a clear "沙箱浏览器不可用" error rather than crash.
+ */
+export interface BrowserLike {
+  /** Navigate to a URL in a real browser; returns rendered page metadata + HTML. */
+  fetch(url: string): Promise<unknown>
+  /** Screenshot the current page (or `url`), returning `{ base64Image }` when available. */
+  screenshot(url?: string, fullPage?: boolean): Promise<unknown>
+  /** Click an element by CSS selector on the current page. */
+  click(selector: string): Promise<unknown>
+  /** Type `text` into an element matched by `selector`. */
+  type(selector: string, text: string): Promise<unknown>
+  /** Run `script` in the page context; returns its result. */
+  evaluate(script: string): Promise<unknown>
+}
+
 export interface SandboxLike {
   commands: {
     run(cmd: string, opts?: { cwd?: string; timeout?: number; signal?: AbortSignal }): Promise<SandboxCommandResult>
@@ -227,6 +249,8 @@ export interface SandboxLike {
     exists(path: string): Promise<boolean>
     remove(path: string): Promise<unknown>
   }
+  /** Optional native browser automation surface (real Chromium + Playwright). */
+  browser?: BrowserLike
 }
 
 export interface MakersContext {

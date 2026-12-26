@@ -95,10 +95,11 @@ Blob keys prefixed with `memory/` are **agent-global** (not prefixed per convers
 - **Connection flow**: `initialize` (captures `Mcp-Session-Id`) → `notifications/initialized` (fire-and-forget, failures ignored) → `tools/list`. Each request has a 15s timeout (`MCP_DEFAULT_TIMEOUT_MS`). Clients are cached per instance (`mcpClientCache`), no repeated handshakes within the same instance; concurrent discovery of the same URL is deduplicated (`mcpInFlight`).
 - **Tool injection**: each server's tools are named `<name>_<tool>` (e.g. `sched_timer_create`), **making it impossible to shadow a built-in tool**; even if a server happens to also have a tool called `web_search`, it only becomes `<server>_web_search`. `tools/call` failures return `{ content, isError: true }`, never throwing. Tool results are truncated to `MCP_TOOL_RESULT_MAX=4000` characters.
 
-The built-in tool table currently has **24 tools** (`buildTools` in `_tools.ts`):
+The built-in tool table currently has **29 tools** (`buildTools` in `_tools.ts`):
 
 - **blob (7)**: `blob_read` / `blob_write` / `blob_edit` / `blob_list` / `blob_delete` / `blob_to_sandbox` / `blob_from_sandbox` — strongly-consistent Blob persistence. `blob_read` and `workspace_read` support `asMedia:true` to return image-typed keys (png/jpg/jpeg/gif/webp extensions, ≤4MB) as OpenAI multimodal `image_url` content, letting the model "see" images.
 - **workspace (5)**: `workspace_list` / `workspace_read` / `workspace_write` / `workspace_edit` / `workspace_run_command` — sandbox workspace tools; writes are mirrored to Blob (`projects/<conversation>/workspace/…`) as they happen, and at turn end if any were used `snapshotWorkspaceToBlob` snapshots all files including command artifacts back to Blob. **Only calling these tools opens a sandbox.**
+- **browser (5)**: `browser_fetch` / `browser_screenshot` / `browser_click` / `browser_type` / `browser_evaluate` — the EdgeOne-native real-Chromium surface (`context.sandbox.browser`): JS-rendered fetch, screenshots (stored as PNG blobs under `screenshots/…` so `blob_read … asMedia:true` can "see" them), clicks, typing and in-page JS evaluation. Gated on the sandbox exposing a `browser`; otherwise each tool returns a clear "沙箱浏览器不可用" error, never crashing.
 - **diary (3)**: `diary_append` / `diary_read` / `diary_search`.
 - **chatlog (2)**: `chatlog_read` / `chatlog_search`.
 - **dnd (3)**: `dnd_set` / `dnd_clear` / `dnd_get`.
