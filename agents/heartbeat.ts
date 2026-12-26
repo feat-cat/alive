@@ -29,6 +29,7 @@ import {
   SELF_ID,
   STORE_READ_LIMIT,
   nowIso,
+  resolveMaxTools,
   type MakersContext,
 } from './_shared.ts'
 import { type ChatResult } from './_llm.ts'
@@ -237,6 +238,11 @@ export async function runHeartbeat(
     },
   })
 
+  // `ALIVE_MAX_TOOLS` budget: 0 disables tools entirely — pass `tools: []` so a
+  // pure-text heartbeat never sends any tool definition to the gateway (parity
+  // with chat's JSON + streaming paths).
+  const maxTools = resolveMaxTools(context)
+
   let result: ChatResult
   // Feature ②: mark the turn active so a concurrent user chat message queues
   // instead of forking a competing turn (cleared in the finally below).
@@ -253,7 +259,7 @@ export async function runHeartbeat(
         },
         ...history,
       ],
-      tools: tools.definitions,
+      tools: maxTools === 0 ? [] : tools.definitions,
       toolRunner: tools.run,
       maxTurns: HEARTBEAT_MAX_TURNS,
       signal: controller.signal,

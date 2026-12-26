@@ -10,7 +10,7 @@
 | `ALIVE_TZ` | 否 | `context.env.ALIVE_TZ`（`readTimeZone`） | 喂给 AI 的墙钟所用 IANA 时区（如 `Asia/Shanghai`）。EdgeOne Functions 运行在 UTC，要北京时间就设 `ALIVE_TZ=Asia/Shanghai`；不设置/为空 = 函数本地时区；无效时区名由 `Intl.DateTimeFormat` 抛错并回落本地。 |
 | `ALIVE_MCP_SERVERS` | 否 | `context.env` | 逗号分隔的公共 MCP 服务器 root URL 列表。每台服务器的工具以 `<name>_<tool>` 注入。支持 `name:https://…` 短前缀与 URL 后 `#token`。只接受 https；连不上的服务器被跳过（best-effort）。 |
 | `ALIVE_AUTH_TOKEN` | 否* | `context.env`（`authToken`） | 可选 Bearer Token。设置后 `/chat`、`/history`、`/stop` 需要 `Authorization: Bearer <token>`（精确、大小写敏感比较，注意非 timing-safe）。**公开部署必须设置**。 |
-| `ALIVE_LLM_EXTRA` | 否 | `context.env`（`parseLlmExtraEnv`） | 可选**原始 JSON 对象字符串**，其顶层属性会以**最高优先级**合并进每次发给 AI 网关的 LLM 请求 body（覆盖 `temperature`、`max_tokens`、`reasoning_effort` 等固定默认）。alive **不解析/校验/理解**内容，只透传合并；非法 JSON 静默忽略。 |
+| `ALIVE_LLM_EXTRA` | 否 | `context.env`（`parseLlmExtraEnv`） | 可选**原始 JSON 对象字符串**，其顶层属性会以**最高优先级**合并进每次发给 AI 网关的 LLM 请求 body。**只有采样参数白名单**上的键能覆盖固定默认（`temperature`、`max_tokens`、`top_p`、`reasoning_effort`、`thinking`、`seed`、`presence_penalty`、`frequency_penalty`）；结构性字段（`model`、`stream`、`messages`、`tools`）永不可被覆盖。alive **不解析/校验/理解**内容，只透传白名单内的键；非法 JSON 静默忽略。 |
 | `ALIVE_MAX_TOOLS` | 否 | `context.env`（`resolveMaxTools`） | 每轮最多执行的工具数，**聊天和心跳统一生效**。正整数 → 用该值（**上限保护：clamp 到 8**）；`0` → **禁用所有工具**（不向模型提供任何工具定义，等价纯文本对话）；未设置/非法/负数 → 默认 4。 |
 
 > *`ALIVE_AUTH_TOKEN` 在表格里标记"否"，但**公开部署必设**——否则匿名者既能读 agent 的私密思考与全部归档，也能 POST `{ "source": "heartbeat" }` 触发付费 LLM 回合。
@@ -50,8 +50,8 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 
 `parseLlmExtraEnv`（`_llm.ts`）只从 `context.env` 读取；当值是一段合法的 **JSON 对象字符串**时，其**顶层属性会以最高优先级**合并进每次发给 AI 网关的 LLM 请求 body——**聊天和心跳统一生效**（两者走同一个 `buildChatBody`）。
 
-- alive **不解析/校验/理解**内容，只是把对象属性透传到请求 body（`temperature`、`max_tokens`、`top_p`、`reasoning_effort`、`thinking`…）。
-- 合并对象**最后应用**，因此它携带的任意键都**覆盖固定默认**（`temperature`、`max_tokens`、`reasoning_effort`…）。
+- alive **不解析/校验/理解**内容，只是把对象属性透传到请求 body。
+- 合并对象**最后应用**，但**只有采样参数白名单**（`LLM_EXTRA_ALLOWED_KEYS`）上的键能覆盖固定默认：`temperature`、`max_tokens`、`top_p`、`reasoning_effort`、`thinking`、`seed`、`presence_penalty`、`frequency_penalty`。**结构性字段（`model`、`stream`、`messages`、`tools`）永不可被覆盖**——运维配置既不能破坏请求结构，也不能绕过代码的工具处理。
 - 值为**未设置 / 空 / 非对象 / 非法 JSON** 时**静默忽略**（请求保持默认，绝不 crash 或失败）。
 
 示例：
@@ -66,7 +66,7 @@ ALIVE_LLM_EXTRA={"temperature":0.2,"max_tokens":2000,"top_p":0.9}
 
 - **正整数** → 用该值，但**钳制到 `MAX_TOOLS_PER_TURN_CAP=8`**：防止误填超大数字（如 `999`）把单轮上下文和成本冲爆——累计的 `TOOL_RESULT_CONTEXT_BUDGET` 仍兜底，但钳住每轮批量让上下文压力可预期。8 是默认 4 的两倍，足够跑更大的并行批。
 - **`0`** → **禁用所有工具**：聊天和心跳都不向模型发送任何工具定义（传 `tools: []`），模型变成纯文本应答，绝不 crash。适合只想要一个纯对话/纯日记的 agent。
-- **未设置 / 空 / 非数字 / 负数** → 回退默认 `MAX_TOOLS_PER_TURN=4`。只认纯无符号整数（`"3"`、`"007"`、`"12"` 合法；`"-1"`、`"4.5"`、`"abc"`、`" 3"` 非法回退）。
+- **未设置 / 空 / 非数字 / 负数** → 回退默认 `MAX_TOOLS_PER_TURN=4`。只认纯无符号整数（`"3"`、`"007"`、`"12"` 合法；`"-1"`、`"4.5"`、`"abc"` 非法回退）。首尾空白会被 trim，所以 `' 3'` 等同 `'3'`（合法，取值 3）。
 
 示例：
 ```

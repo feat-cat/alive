@@ -447,10 +447,13 @@ export const LLM_EXTRA_ENV = 'ALIVE_LLM_EXTRA'
  * Parse `ALIVE_LLM_EXTRA` (read only from `context.env`, never process.env) into
  * a plain object that overrides the fixed default LLM request parameters.
  *
- * The value is a RAW JSON object string — alive does NOT parse, validate or
- * interpret its contents, it only passes the object's top-level properties
- * through into the AI-gateway request body (merged LAST so it wins over every
- * hard-coded default like `temperature` / `max_tokens` / `reasoning_effort`).
+ * The value is a RAW JSON object string — alive does NOT validate or interpret
+ * its contents beyond a whitelist, it passes only the object's top-level
+ * properties that are on `LLM_EXTRA_ALLOWED_KEYS` (sampling parameters like
+ * `temperature` / `max_tokens` / `reasoning_effort`) through into the
+ * AI-gateway request body (merged LAST so they win over every hard-coded
+ * default). Keys outside that whitelist — structural fields such as `model`,
+ * `stream`, `messages`, `tools` — are ignored and never merged.
  *
  * Failure handling: an unset var, a non-string value, or invalid JSON all
  * degrade silently to `{}` (the request keeps its defaults) — a malformed
@@ -471,6 +474,25 @@ export function parseLlmExtraEnv(context: MakersContext): Record<string, unknown
 }
 
 /**
+ * Keys from `ALIVE_LLM_EXTRA` (see `parseLlmExtraEnv`) that are allowed to
+ * override the fixed request body. Only request-parameter (sampling) knobs are
+ * on the list — structural fields like `model` / `stream` / `messages` / `tools`
+ * are deliberately NOT, so an operator config can never corrupt the request
+ * shape or bypass the code's tool handling. Anything outside this set is
+ * ignored (never merged).
+ */
+export const LLM_EXTRA_ALLOWED_KEYS: readonly string[] = [
+  'temperature',
+  'max_tokens',
+  'top_p',
+  'reasoning_effort',
+  'thinking',
+  'seed',
+  'presence_penalty',
+  'frequency_penalty',
+]
+
+/**
  * Build the OpenAI-compatible request body shared by the blocking
  * (`stream: false`) and streaming (`stream: true`) completion calls.
  * DeepSeek V4's strict serde requires the `name` fields on non-system
@@ -479,7 +501,9 @@ export function parseLlmExtraEnv(context: MakersContext): Record<string, unknown
  *
  * `extraBody` (from `ALIVE_LLM_EXTRA`, see `parseLlmExtraEnv`) is spread LAST
  * so its keys override every default already placed on the body — it is the
- * highest-priority layer for request-parameter passthrough.
+ * highest-priority layer for request-parameter passthrough. It is filtered to
+ * `LLM_EXTRA_ALLOWED_KEYS` first so only sampling parameters can override the
+ * body; structural fields can never be clobbered.
  */
 export function buildChatBody(
   gateway: GatewayEnv,
@@ -521,8 +545,14 @@ export function buildChatBody(
     }))
   }
   if (maxTokens !== undefined) body.max_tokens = maxTokens
-  // Highest priority: `ALIVE_LLM_EXTRA` overrides every default above.
-  if (extraBody && Object.keys(extraBody).length > 0) Object.assign(body, extraBody)
+  // Highest priority: `ALIVE_LLM_EXTRA` overrides every default above, but only
+  // for keys on the sampling whitelist (LLM_EXTRA_ALLOWED_KEYS) — structural
+  // fields (model/stream/messages/tools) are never overridable by operator config.
+  if (extraBody && Object.keys(extraBody).length > 0) {
+    for (const key of Object.keys(extraBody)) {
+      if (LLM_EXTRA_ALLOWED_KEYS.includes(key)) body[key] = extraBody[key]
+    }
+  }
   return body
 }
 

@@ -207,7 +207,11 @@ describe('POST /chat', () => {
     assert.match(system, /正在等你的回应/)
     assert.match(system, /\[system: …\]/)
     assert.match(system, /没有前缀的才是真实对话/)
-    assert.match(system, /最多调用 4 个工具/)
+    // The tool budget is set generically (the number is left to the system /
+    // ALIVE_MAX_TOOLS, not hard-coded as "4").
+    assert.match(system, /工具预算/)
+    assert.doesNotMatch(system, /最多调用 4 个工具/)
+    assert.match(system, /由系统设定/)
     assert.match(system, /把话攒到最后/)
     // Ordering: wall-clock persona first, then the conversation-mode section,
     // then the [system: …]-marker history guidance.
@@ -1126,6 +1130,52 @@ describe('POST /chat', () => {
     assert.equal(typeof last?.content, 'string')
     assert.match(String(last?.content), /notes\.md/)
     assert.match(String(last?.content), /blob key `uploads\//)
+  })
+
+  test('M1: rejects sending images and files together (no orphaned blob, clear error)', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        message: '看图也带文件',
+        images: ['data:image/png;base64,AAA'],
+        files: [{ name: 'a.txt', type: 'text/plain', data: 'data:text/plain;base64,QQ==' }],
+        stream: false,
+      },
+    }))
+    assert.equal(res.status, 500)
+    const body = (await res.json()) as { ok?: boolean; error?: string }
+    assert.match(body.error ?? '', /图片和文件不能同时发送/)
+    // No blob was written and no user row persisted — nothing is orphaned.
+    const uploadKeys = [...blob.blobMap.keys()].filter((k) => k.includes('/uploads/'))
+    assert.equal(uploadKeys.length, 0, 'no upload blob is written for a rejected request')
+    assert.equal(store.messageLog.length, 0, 'no user row is persisted for a rejected request')
+  })
+
+  test('L2: a punctuation-only filename (no alphanumeric) falls back to "file" in the blob key', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mockGateway(llmTextResponse('ok'))
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        message: '这个文件名叫...',
+        files: [{ name: '...', type: 'text/plain', data: 'data:text/plain;base64,QQ==' }],
+        stream: false,
+      },
+    }))
+    assert.equal(res.status, 200)
+    // sanitizeFileName drops a name with no alphanumeric char to 'file', so the
+    // blob key ends in '-file' rather than the raw punctuation segment.
+    const keys = [...blob.blobMap.keys()].filter((k) => k.includes('/uploads/'))
+    assert.equal(keys.length, 1)
+    assert.match(keys[0] ?? '', /-[a-zA-Z0-9]*file$/)
+    assert.ok(!(keys[0] ?? '').endsWith('-...'), 'punctuation-only name is not used verbatim')
   })
 
   test('file upload accepts a bare data URL string and rejects oversized files', async () => {

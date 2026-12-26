@@ -10,7 +10,7 @@
 | `ALIVE_TZ` | No | `context.env.ALIVE_TZ` (`readTimeZone`) | IANA timezone for the wall clock shown to the AI (e.g. `Asia/Shanghai`). EdgeOne Functions run in UTC, so for Beijing time set `ALIVE_TZ=Asia/Shanghai`; unset/empty = function-local timezone; an invalid timezone name makes `Intl.DateTimeFormat` throw and falls back to local. |
 | `ALIVE_MCP_SERVERS` | No | `context.env` | Comma-separated list of public MCP server root URLs. Each server's tools are injected as `<name>_<tool>`. Supports the `name:https://…` short prefix and a `#token` after the URL. https only; unreachable servers are skipped (best-effort). |
 | `ALIVE_AUTH_TOKEN` | No* | `context.env` (`authToken`) | Optional Bearer token. When set, `/chat`, `/history`, `/stop` require `Authorization: Bearer <token>` (exact, case-sensitive comparison; note: not timing-safe). **Required for any public deployment.** |
-| `ALIVE_LLM_EXTRA` | No | `context.env` (`parseLlmExtraEnv`) | Optional **raw JSON object** string whose top-level properties are merged (highest priority) into every LLM request body sent to the AI Gateway. Overrides fixed defaults like `temperature`, `max_tokens`, `reasoning_effort`. alive does NOT parse/validate the content — it only passes it through. Invalid JSON is ignored silently. |
+| `ALIVE_LLM_EXTRA` | No | `context.env` (`parseLlmExtraEnv`) | Optional **raw JSON object** string whose top-level properties are merged (highest priority) into every LLM request body sent to the AI Gateway. Only keys on a **sampling whitelist** override the fixed defaults (`temperature`, `max_tokens`, `top_p`, `reasoning_effort`, `thinking`, `seed`, `presence_penalty`, `frequency_penalty`); structural fields (`model`, `stream`, `messages`, `tools`) are never overridable. alive does NOT parse/validate the content — it only passes through whitelisted keys. Invalid JSON is ignored silently. |
 | `ALIVE_MAX_TOOLS` | No | `context.env` (`resolveMaxTools`) | Max tools executed per LLM round, **shared by chat and heartbeat**. A positive integer → that value (**clamped to 8** as a hard ceiling); `0` → **tools disabled** (no tool definitions are sent to the model, an equivalent of a pure-text conversation); unset/invalid/negative → the default `MAX_TOOLS_PER_TURN` (4). |
 | `ALIVE_DND_SOURCES` | No | `context.env` (`resolveDndSources`) | Comma-separated list of sources the AI may block via `dnd_set` (default `user,heartbeat,timer`). A `none` marker anywhere disables DND entirely (no `dnd_set`/`dnd_clear`/`dnd_get` tools are registered). Custom sources (e.g. `mail`) are allowed. The decision always keys on the request body's `source` field. |
 
@@ -51,8 +51,8 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 
 `parseLlmExtraEnv` (`_llm.ts`) reads it (only from `context.env`) and, when the value is a valid **JSON object string**, its **top-level properties are merged (highest priority)** into every LLM request body sent to the AI Gateway — for both **chat and heartbeat** (both go through the same `buildChatBody`).
 
-- alive does **not parse, validate or interpret** the content — it only passes the object's properties through to the request body (`temperature`, `max_tokens`, `top_p`, `reasoning_effort`, `thinking`, …).
-- The merged object is applied **last**, so any key it carries **overrides the fixed defaults** (`temperature`, `max_tokens`, `reasoning_effort`, …).
+- alive does **not parse, validate or interpret** the content — it only passes the object's properties through to the request body.
+- The merged object is applied **last**, but **only keys on a sampling whitelist** (`LLM_EXTRA_ALLOWED_KEYS`) override the fixed defaults: `temperature`, `max_tokens`, `top_p`, `reasoning_effort`, `thinking`, `seed`, `presence_penalty`, `frequency_penalty`. **Structural fields (`model`, `stream`, `messages`, `tools`) are never overridable** by this config, so an operator setting cannot corrupt the request shape or bypass the code's tool handling.
 - A value that is **unset, empty, not an object, or invalid JSON is silently ignored** (the request keeps its defaults) — a malformed config never crashes or fails an LLM request.
 - Examples:
   ```
@@ -75,7 +75,7 @@ AI_GATEWAY_MODEL=@makers/deepseek-v4-flash
 
 - **Positive integer** → that value, but **clamped to `MAX_TOOLS_PER_TURN_CAP=8`**: a typo'd huge number (e.g. `999`) must not flood a single round's context or spend — the cumulative `TOOL_RESULT_CONTEXT_BUDGET` still bounds the turn, but capping the per-round batch keeps each round's context pressure predictable. 8 is twice the sane default of 4, generous enough for a bigger parallel batch.
 - **`0`** → **tools disabled**: neither chat nor heartbeat sends any tool definition to the model (`tools: []`), making it a pure-text responder — and it never crashes. Suits an agent you only want for plain conversation / diary.
-- **Unset / empty / non-numeric / negative** → the default `MAX_TOOLS_PER_TURN=4`. Only a pure unsigned integer is accepted (`"3"`, `"007"`, `"12"` are valid; `"-1"`, `"4.5"`, `"abc"`, `" 3"` fall back).
+- **Unset / empty / non-numeric / negative** → the default `MAX_TOOLS_PER_TURN=4`. Only a pure unsigned integer is accepted (`"3"`, `"007"`, `"12"` are valid; `"-1"`, `"4.5"`, `"abc"` fall back). Leading/trailing whitespace is trimmed first, so `' 3'` is equivalent to `'3'` (valid → 3).
 
 Examples:
 ```

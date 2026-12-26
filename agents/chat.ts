@@ -1192,7 +1192,10 @@ async function validateAndStoreFiles(context: MakersContext, files: ChatFileInpu
 /** Strip characters unsafe for a blob-key filename segment. */
 function sanitizeFileName(name: string): string {
   const clean = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80).trim()
-  return clean.length > 0 ? clean : 'file'
+  // Defense (L2): require at least one alphanumeric char — a name made only of
+  // `.`/`-`/`_` (e.g. "..." or "---") has no real content and falls back.
+  if (!/[a-zA-Z0-9]/.test(clean)) return 'file'
+  return clean
 }
 
 /** A short extension (with dot) for an unrecognized MIME, or null. */
@@ -1226,6 +1229,12 @@ export async function onRequest(context: any): Promise<Response> {
     const images = validateImages(imagesValue(ctx))
     const fileInputs = filesValue(ctx)
     if (!message.trim() && images.length === 0 && fileInputs.length === 0) throw new Error('message is required and must not be empty.')
+    // M1: images and files together cannot be sent in one turn — a file-only
+    // persist would drop the image parts (and vice-versa) and orphan the stored
+    // blob. Reject clearly up front so no half-stored upload reaches the blob.
+    if (images.length > 0 && fileInputs.length > 0) {
+      throw new Error('图片和文件不能同时发送，请分开发送（一次只发图片或只发文件）。')
+    }
     const conversationId = resolveConversationId(ctx, SELF_ID)
     // DND gate (plan B — ONLY the body `source` field decides): a blocked
     // source (user/heartbeat/timer) is persisted into context but NOT answered

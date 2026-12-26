@@ -1465,6 +1465,49 @@ describe('request-parameter passthrough (ALIVE_LLM_EXTRA)', () => {
     assert.equal(body.top_p, 0.9)
   })
 
+  test('extraBody is whitelisted: model / stream / messages / tools are never overridden (M2)', () => {
+    const body = buildChatBody(
+      { ...gateway, reasoningEffort: 'none' },
+      [{ role: 'user', content: 'hi' }],
+      [{ name: 'x', description: 'd', parameters: {} }],
+      0.7,
+      600,
+      false,
+      {
+        model: 'evil-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'hijacked' }],
+        tools: [{ type: 'function', function: { name: 'evil', parameters: {} } }],
+        temperature: 0.2, // whitelisted — must still apply
+      },
+    )
+    // Structural fields are untouched by the operator passthrough.
+    assert.equal(body.model, gateway.model)
+    assert.equal(body.stream, false)
+    assert.deepEqual(body.messages, [{ role: 'user', name: 'user', content: 'hi' }])
+    assert.ok(Array.isArray(body.tools) && body.tools.length === 1 && (body.tools[0] as { function: { name: string } }).function.name === 'x')
+    // Whitelisted sampling key still overrides the default.
+    assert.equal(body.temperature, 0.2)
+  })
+
+  test('parseLlmExtraEnv result is filtered at merge time: only whitelisted keys reach the body (M2)', () => {
+    const body = buildChatBody(
+      gateway,
+      [{ role: 'user', content: 'hi' }],
+      undefined,
+      0.7,
+      undefined,
+      false,
+      parseLlmExtraEnv(makeContext({
+        env: { ...gatewayEnv(), ALIVE_LLM_EXTRA: '{"temperature":0.3,"model":"evil","stream":true,"top_p":0.5}' },
+      })),
+    )
+    assert.equal(body.temperature, 0.3)
+    assert.equal(body.top_p, 0.5)
+    assert.equal(body.model, gateway.model)
+    assert.equal(body.stream, false)
+  })
+
   test('chatCompletion merges ALIVE_LLM_EXTRA into the non-stream request body', async () => {
     const bodies: Array<Record<string, unknown>> = []
     mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {

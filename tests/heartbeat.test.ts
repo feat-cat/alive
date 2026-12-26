@@ -504,6 +504,35 @@ describe('runHeartbeat', () => {
     assert.doesNotMatch(trigger?.content ?? '', /## 我的记忆/)
   })
 
+  test('ALIVE_MAX_TOOLS=0 disables tools: the heartbeat request body sends no tool definitions (parity with chat)', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    // `0` = tools disabled; a pure-text heartbeat must not send any tool
+    // definition to the gateway (H1 fix — previously tools were always sent).
+    const context = makeContext({
+      store,
+      env: { ...gatewayEnv(), ALIVE_MAX_TOOLS: '0' } as Env,
+    })
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify(llmTextResponse('只是安静醒着，没有动工具。')), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
+    await runHeartbeat(context)
+
+    assert.ok(bodies.length >= 1)
+    const decision = bodies[0] as { tools?: unknown }
+    // With ALIVE_MAX_TOOLS=0 the heartbeat sends no tool definitions to the
+    // gateway — buildChatBody omits the `tools` key entirely for an empty set
+    // (exactly like chat's JSON + streaming paths, parity for H1).
+    assert.ok(!('tools' in decision), 'no tool definitions are sent when ALIVE_MAX_TOOLS=0')
+  })
+
   test('heartbeat replays image-user history rows to the gateway as image_url parts (multimodal, like chat)', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
     store.addMessage(SELF_ID, {
@@ -722,8 +751,11 @@ describe('runHeartbeat', () => {
     assert.match(HEARTBEAT_SYSTEM, /compact 是旧对话压缩摘要/)
     assert.match(HEARTBEAT_SYSTEM, /没有前缀的才是真实对话/)
     // The tool budget is shared between chat and heartbeat (one per request,
-    // never both — so it is not duplicated per request).
-    assert.match(HEARTBEAT_SYSTEM, /最多调用 4 个工具/)
+    // never both — so it is not duplicated per request). The number is NOT
+    // hard-coded in the prompt: the ceiling is left to the system (ALIVE_MAX_TOOLS).
+    assert.match(HEARTBEAT_SYSTEM, /工具预算/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /最多调用 4 个工具/)
+    assert.match(HEARTBEAT_SYSTEM, /由系统设定/)
     assert.match(HEARTBEAT_SYSTEM, /把话攒到最后/)
     // The "someone is waiting" behaviour stays first-class.
     assert.match(HEARTBEAT_SYSTEM, /先看一眼有没有人在等你/)
