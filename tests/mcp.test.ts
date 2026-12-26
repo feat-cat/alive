@@ -16,6 +16,7 @@ import {
   parseMcpServers,
 } from '../agents/_mcp.ts'
 import { buildToolsAsync } from '../agents/_tools.ts'
+import { buildChatBody } from '../agents/_llm.ts'
 import { SELF_ID } from '../agents/_shared.ts'
 import { makeContext } from './_helpers.ts'
 
@@ -449,11 +450,97 @@ describe('buildToolsAsync integration', () => {
 
     const pingDef = tools.definitions.find((d) => d.name === 'mcp.test_ping')
     assert.equal(pingDef?.description, 'ping desc')
-    assert.equal(pingDef?.parameters.type, 'object')
+    // MCP inputSchema is normalized to the flat property-map shape (NOT the full
+    // { type, properties, required } schema), so `properties` contents surface
+    // directly and the gateway's { type:'object', properties, required } wrapper
+    // stays well-formed.
+    assert.deepEqual(pingDef?.parameters, { n: { type: 'number' } })
 
     const result = await tools.run('mcp.test_ping', { n: 1 })
     assert.equal(result.isError, undefined)
     assert.equal(result.content, 'pong')
+  })
+
+  test('buildChatBody wraps a normalized MCP tool into a well-formed schema (no nesting)', async () => {
+    // A full JSON Schema inputSchema (type/properties/required/$schema/…), as a
+    // real MCP server returns from tools/list.
+    const fullSchema = {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'the issue id' },
+        comment: { type: 'string', description: 'the comment body' },
+      },
+      required: ['id'],
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      additionalProperties: false,
+    }
+    mock.method(globalThis, 'fetch', makeMcpFetch([
+      {
+        url: 'https://mcp.test/x',
+        tools: [{ name: 'add_comment', description: 'add a comment', inputSchema: fullSchema }],
+      },
+    ]))
+    const context = makeContext({ env: { ALIVE_MCP_SERVERS: 'https://mcp.test/x' } })
+    const tools = await buildToolsAsync({ context, conversationId: SELF_ID })
+    const def = tools.definitions.find((d) => d.name === 'mcp.test_add_comment')
+
+    // Normalized to the flat property-map shape (just the `properties` contents),
+    // NOT the whole inputSchema.
+    assert.deepEqual(def?.parameters, {
+      id: { type: 'string', description: 'the issue id' },
+      comment: { type: 'string', description: 'the comment body' },
+    })
+
+    // buildChatBody's { type:'object', properties, required } wrapper must stay
+    // well-formed: `properties` is the flat map and `required` lists its keys —
+    // the schema is never nested under `properties`.
+    const body = buildChatBody(
+      { apiKey: 'k', baseUrl: 'https://gateway.test', model: 'm' },
+      [{ role: 'user', content: 'hi' }],
+      tools.definitions.filter((d) => d.name.startsWith('mcp.test_')),
+      0.6,
+      undefined,
+      false,
+    )
+    const wired = (body.tools as Array<{
+      type: string
+      function: { name: string; parameters: Record<string, unknown> }
+    }>).find((t) => t.function.name === 'mcp.test_add_comment')
+    assert.ok(wired, 'the MCP tool is present in the request body')
+    assert.deepEqual(wired.function.parameters, {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'the issue id' },
+        comment: { type: 'string', description: 'the comment body' },
+      },
+      required: ['id', 'comment'],
+    })
+    // Sanity: the full schema must not be nested under `properties`.
+    assert.deepEqual(
+      (wired.function.parameters.properties as Record<string, unknown>).type,
+      undefined,
+      'properties must be the flat property map, not the whole schema',
+    )
+  })
+
+  test('an MCP tool with no inputSchema properties normalizes to {}', async () => {
+    mock.method(globalThis, 'fetch', makeMcpFetch([
+      {
+        url: 'https://mcp.test/y',
+        tools: [
+          { name: 'no_schema', description: 'no schema' },
+          { name: 'empty_props', description: 'empty props', inputSchema: { type: 'object' } },
+        ],
+      },
+    ]))
+    const context = makeContext({ env: { ALIVE_MCP_SERVERS: 'https://mcp.test/y' } })
+    const tools = await buildToolsAsync({ context, conversationId: SELF_ID })
+
+    const noSchema = tools.definitions.find((d) => d.name === 'mcp.test_no_schema')
+    assert.deepEqual(noSchema?.parameters, {})
+
+    const emptyProps = tools.definitions.find((d) => d.name === 'mcp.test_empty_props')
+    assert.deepEqual(emptyProps?.parameters, {})
   })
 
   test('degrades to the handwritten 20 when MCP discovery fails', async () => {

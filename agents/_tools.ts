@@ -599,10 +599,27 @@ export function buildTools(tc: ToolContext): ToolRegistry {
   for (const def of buildMcpTools(cachedMcpClients())) {
     if (usedNames.has(def.name)) continue
     usedNames.add(def.name)
+    // MCP tools expose a FULL JSON Schema in `def.parameters` (`inputSchema`,
+    // with `type` / `properties` / `required` / `$schema` / `additionalProperties`).
+    // buildChatBody wraps every tool's parameters as
+    //   { type: 'object', properties: <params>, required: Object.keys(<params>) },
+    // so a full schema here would nest `properties: <entire schema>` and
+    // `required: <schema top-level keys>` — a malformed schema that 400s the
+    // DeepSeek gateway. Normalize to the flat property-map shape the handwritten
+    // tools use (`{ key: <prop schema> }`): all keys become `required`, matching
+    // the handwritten tools' "everything is required" semantics. Missing /
+    // non-object properties degenerate to `{}` (valid, like a no-arg tool).
+    const rawParams = def.parameters && typeof def.parameters === 'object'
+      ? (def.parameters as Record<string, unknown>)
+      : {}
+    const mcpParams =
+      rawParams.properties && typeof rawParams.properties === 'object'
+        ? (rawParams.properties as Record<string, unknown>)
+        : {}
     entries.push({
       name: def.name,
       description: def.description,
-      parameters: def.parameters,
+      parameters: mcpParams,
       run: (_tc, args) => def.run(args, _tc.signal),
     })
   }
