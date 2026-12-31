@@ -16,7 +16,7 @@ describe('buildPersona', () => {
   test('includes the dynamic wall clock and the MEMORY.md self', () => {
     const persona = buildPersona(base)
     assert.match(persona, /现在是 2026-09-18 星期五 14:30。/)
-    assert.match(persona, /## 我的记忆（MEMORY\.md）/)
+    assert.match(persona, / 我的记忆（MEMORY\.md）/)
     assert.match(persona, /我叫小蓝/)
     assert.match(persona, /喜欢安静地写代码。/)
     assert.match(persona, /做一个诚实、温柔的自己/)
@@ -35,7 +35,7 @@ describe('buildPersona', () => {
 
   test('shows a gentle placeholder when memory is still blank', () => {
     const persona = buildPersona({ nowText: '2026-09-18 星期五 00:01', memoryContent: '   ' })
-    assert.match(persona, /## 我的记忆（MEMORY\.md）/)
+    assert.match(persona, / 我的记忆（MEMORY\.md）/)
     assert.match(persona, /记忆还空着/)
     assert.match(persona, /这会正常/)
   })

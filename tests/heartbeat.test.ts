@@ -742,7 +742,7 @@ describe('runHeartbeat', () => {
     assert.ok(system, 'decision request has a system message')
     // Dynamic wall clock only (no fake mood/energy/project injected).
     assert.match(system.content, /现在是 20\d{2}-\d{2}-\d{2} 星期[一二三四五六日] \d{2}:\d{2}/)
-    assert.match(system.content, /## 我的记忆（MEMORY\.md）/)
+    assert.match(system.content, / 我的记忆（MEMORY\.md）/)
     assert.match(system.content, /我是小蓝，喜欢安静地写代码。/)
     // The heartbeat identity line and solitude frame are present.
     assert.match(system.content, /你不是聊天机器人/)

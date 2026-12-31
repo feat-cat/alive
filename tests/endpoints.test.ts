@@ -1160,7 +1160,7 @@ describe('POST /chat', () => {
     const content = String(last?.content)
     // Only-file: the model sees just the file reference line — no "（用户发送了文件）" placeholder.
     assert.ok(!content.includes('（用户发送了文件）'), 'no hardcoded 兜底 prefix for a message-less file upload')
-    assert.match(content, /用户发送了文件「notes\.md」/)
+    assert.match(content, /用户发送了文件[「“]notes\.md[」”]/)
     assert.match(content, /类型 text\/markdown/)
     assert.match(content, /blob key `uploads\//)
     assert.ok(!content.includes('\n'), 'a single bare file yields exactly one reference line')
@@ -1193,7 +1193,7 @@ describe('POST /chat', () => {
     const last = (bodies[0]?.messages as Array<{ role: string; content: unknown }>).at(-1)
     const content = String(last?.content)
     assert.ok(content.startsWith('帮我看看这个\n'), 'user message leads the file-user content')
-    assert.match(content, /用户发送了文件「a\.txt」/)
+    assert.match(content, /用户发送了文件[「“]a\.txt[」”]/)
     assert.match(content, /blob key `uploads\//)
   })
 

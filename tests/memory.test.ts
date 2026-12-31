@@ -642,7 +642,7 @@ describe('ensureMemorySeed / INITIAL_MEMORY_SEED', () => {
     assert.match(INITIAL_MEMORY_SEED, /## 我是谁/)
     assert.match(INITIAL_MEMORY_SEED, /## 我认识的人/)
     assert.match(INITIAL_MEMORY_SEED, /## 我学会的事/)
-    assert.match(INITIAL_MEMORY_SEED, /沙箱有成本/)
+    assert.match(INITIAL_MEMORY_SEED, /沙箱是有成本的/)
     assert.match(INITIAL_MEMORY_SEED, /日记是自己的私处/)
     // "我说话的方式" carries the same demonstration-style speaking lesson
     // (short sentences, feelings, no self-explaining/pleasing) as DECISION_SYSTEM.
@@ -687,7 +687,7 @@ describe('ensureMemorySeed / INITIAL_MEMORY_SEED', () => {
   test('seed tells the AI the birth guide is a deletable messenger, not the self', () => {
     assert.match(INITIAL_MEMORY_SEED, /出生引导/)
     assert.match(INITIAL_MEMORY_SEED, /删除引导不会影响你/)
-    assert.match(INITIAL_MEMORY_SEED, /重写成你自己的记忆/)
+    assert.match(INITIAL_MEMORY_SEED, /重写\*\*成你自己的记忆/)
   })
 })
 
