@@ -7,7 +7,7 @@
     "framework": "openai-sdk",
     "timeout": 1800,
     "sandbox": {
-      "timeout": 300
+      "timeout": 3600
     }
   }
 }
