@@ -338,6 +338,22 @@
     return blocks;
   }
 
+  /**
+   * True when an assistant history message came from the agent's own heartbeat
+   * introspection (archive metadata `source === 'heartbeat'`) rather than a
+   * user-driven chat reply. Pure so node:test can pin it.
+   */
+  function isHeartbeatMessage(m) {
+    return !!(
+      m &&
+      typeof m === 'object' &&
+      m.role === 'assistant' &&
+      m.metadata &&
+      typeof m.metadata === 'object' &&
+      m.metadata.source === 'heartbeat'
+    );
+  }
+
   const CORE = {
     parseSSEChunk,
     parseSSELine,
@@ -351,6 +367,7 @@
     safeHref,
     parseInline,
     markdownToBlocks,
+    isHeartbeatMessage,
     MAX_FILE_SIZE,
     MAX_IMAGE_BYTES,
   };
@@ -508,6 +525,7 @@
     root.dataset.thinking = s.thinking ? 'on' : 'off';
     root.dataset.tools = s.tools ? 'on' : 'off';
     root.dataset.summary = s.summary ? 'on' : 'off';
+    root.dataset.heartbeat = s.heartbeat ? 'on' : 'off';
 
     root.style.setProperty('--accent', accent);
     root.style.setProperty('--on-accent', onAccent(accent));
@@ -1890,6 +1908,14 @@
       }
 
       // assistant
+      if (CORE.isHeartbeatMessage(m)) {
+        // AI 独自醒来的心跳自省回复（非用户对话回复）：明显区分渲染。
+        // 保留思考 + 正文 markdown，但加独立标签、弱化视觉（复用 sys-line 风格）。
+        if (!s.heartbeat) continue;
+        appendHeartbeatAssistant(m, content, reasoning);
+        lastTurn = m.turn;
+        continue;
+      }
       if (reasoning && s.thinking) {
         const a = createAssistant();
         const t = ensureThinking(a);
@@ -1935,6 +1961,42 @@
     a.finalized = true;
     buildActions(a, 'done');
     el.messages.appendChild(a.root);
+  }
+
+  /**
+   * 渲染一条「心跳自省」回复（AI 独自醒来时的输出，非用户对话回复）。
+   * 保留与普通回复一致的思考/正文/markdown，但整体弱化为独立样式：
+   * “💓 心跳自省”标签 + 灰底卡片、半透明，与对话回复明显区分。
+   */
+  function appendHeartbeatAssistant(m, content, reasoning) {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-heartbeat';
+
+    const tag = document.createElement('div');
+    tag.className = 'heartbeat-tag';
+    tag.textContent = '💓 心跳自省';
+
+    const card = document.createElement('div');
+    card.className = 'heartbeat-card';
+
+    // 复用普通助手的思考/正文渲染逻辑，但只取内部结构（不挂 root/actions）。
+    const a = createAssistant();
+    if (reasoning) {
+      const t = ensureThinking(a);
+      t.text.textContent = reasoning;
+      t.label.textContent = '已思考';
+      t.done = true;
+      setThinkingOpen(t, false);
+    }
+    if (content) {
+      const answer = ensureAnswer(a);
+      a.plainParagraphs = String(content).split('\n');
+      a.paragraphs = [];
+      setAnswerMarkdown(a, String(content));
+    }
+    card.appendChild(a.body);
+    wrap.append(tag, card);
+    el.messages.appendChild(wrap);
   }
 
   function appendToolHistoryRow(m) {

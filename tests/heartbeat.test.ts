@@ -18,6 +18,7 @@ import assert from 'node:assert/strict'
 import { mock } from 'node:test'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
 import { runHeartbeat, HEARTBEAT_SYSTEM } from '../agents/heartbeat.ts'
+import { onRequest as historyOnRequest } from '../agents/history.ts'
 import { setLlmRetryForTesting } from '../agents/_llm.ts'
 import { dateKey, INITIAL_MEMORY_SEED } from '../agents/_memory.ts'
 import { SELF_ID, type Env } from '../agents/_shared.ts'
@@ -308,6 +309,60 @@ describe('runHeartbeat', () => {
     // The quiet resting fallback stays for a zero-tool empty heartbeat.
     const last = store.messageLog.at(-1)
     assert.match(last?.content ?? '', /做了一些事/)
+  })
+
+  test('heartbeat assistant reply is archived with source:heartbeat so /history can tell it from a chat reply', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const context = withGatewayEnv(store)
+    mockGateway(llmTextResponse('独自想了想今天的事，心里很安静。'))
+
+    await runHeartbeat(context)
+
+    // The heartbeat reply lands in the chatlog archive with kind assistant AND
+    // metadata.source === 'heartbeat' — the frontend marker for autonomous
+    // introspection vs a user-driven chat reply.
+    const chatlog = (blob.blobMap.get(`chatlog/${dateKey(new Date())}.jsonl`) ?? '')
+      .split('\n')
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as {
+        role: string
+        kind: string
+        content: string
+        metadata?: Record<string, unknown>
+      })
+    const reply = chatlog.find((record) => record.role === 'assistant' && record.kind === 'assistant')
+    assert.ok(reply, 'an assistant reply record is archived')
+    assert.ok(reply?.content.includes('独自想了想今天的事'))
+    assert.equal(reply?.metadata?.source, 'heartbeat')
+    assert.equal(reply?.metadata?.kind, 'agent-log')
+    assert.equal(reply?.metadata?.logKind, 'heartbeat')
+
+    // The store row also carries the source (harmless — it is the agent's own log).
+    const last = store.messageLog.at(-1)
+    assert.equal((last?.metadata as { source?: string } | undefined)?.source, 'heartbeat')
+  })
+
+  test('heartbeat assistant reply source marker flows through GET /history', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const context = withGatewayEnv(store)
+    mockGateway(llmTextResponse('醒着，写一行日记。'))
+
+    await runHeartbeat(context)
+
+    const res = await historyOnRequest(makeContext({ url: `/history?conversation_id=${SELF_ID}&include=all` }))
+    assert.equal(res.status, 200)
+    const body = await res.json() as {
+      ok: boolean
+      messages: Array<{ role: string; kind: string; content: string; metadata?: Record<string, unknown> }>
+    }
+    assert.equal(body.ok, true)
+    const reply = body.messages.find((message) => message.role === 'assistant' && message.kind === 'assistant')
+    assert.ok(reply, '/history exposes the heartbeat assistant reply')
+    assert.equal(reply?.metadata?.source, 'heartbeat')
   })
 
   test('gateway failure: runHeartbeat rejects with the gateway error', async () => {

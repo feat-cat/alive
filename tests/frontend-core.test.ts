@@ -59,6 +59,7 @@ interface AliveCore {
   safeHref: (url: string) => string | null
   parseInline: (src: string) => InlineToken[]
   markdownToBlocks: (md: string) => MarkdownBlock[]
+  isHeartbeatMessage: (m: unknown) => boolean
 }
 
 describe('edgeone.json agents.timeout', () => {
@@ -236,6 +237,45 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
       { name: 'note.md', type: 'text/markdown', data: 'data:text/markdown;base64,MD' },
       { name: 'no-url', type: '', data: 'data:text/plain;base64,AAAA' },
     ])
+  })
+
+  test('isHeartbeatMessage tells heartbeat introspection replies from chat replies', async () => {
+    const c = await core
+    assert.equal(typeof c.isHeartbeatMessage, 'function')
+
+    // Heartbeat-sourced assistant reply (archive metadata.source === 'heartbeat').
+    assert.equal(
+      c.isHeartbeatMessage({
+        role: 'assistant',
+        kind: 'assistant',
+        content: '独自想了想',
+        metadata: { kind: 'agent-log', logKind: 'heartbeat', source: 'heartbeat' },
+      }),
+      true,
+    )
+
+    // A normal user-driven chat reply must NOT be classified as heartbeat.
+    assert.equal(
+      c.isHeartbeatMessage({ role: 'assistant', kind: 'assistant', content: '这是对话回复' }),
+      false,
+    )
+    // Legacy / hand-written chatlog rows without metadata are plain chat replies.
+    assert.equal(
+      c.isHeartbeatMessage({ role: 'assistant', kind: 'assistant', content: '早前回复', metadata: {} }),
+      false,
+    )
+    // Tool records and user rows are never heartbeat replies.
+    assert.equal(
+      c.isHeartbeatMessage({ role: 'assistant', kind: 'tool', content: '[调用工具]', metadata: { kind: 'tool' } }),
+      false,
+    )
+    assert.equal(
+      c.isHeartbeatMessage({ role: 'user', kind: 'user', content: '你好', metadata: {} }),
+      false,
+    )
+    // Non-object / null input degrades to false.
+    assert.equal(c.isHeartbeatMessage(null), false)
+    assert.equal(c.isHeartbeatMessage(undefined), false)
   })
 })
 

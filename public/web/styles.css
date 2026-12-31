@@ -1284,6 +1284,41 @@ html[data-summary="off"] .summary { display: none !important; }
 }
 
 /* ==========================================================================
+   心跳自省回复（AI 独自醒来时的 assistant 输出，非用户对话回复）
+   明显区别于左侧用户气泡 / 右侧助手气泡：独立标签 + 灰底卡片、半透明，
+   弱化但仍保留思考与 markdown 正文。
+   ========================================================================== */
+.msg-heartbeat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  max-width: 92%;
+  animation: fadeUp 180ms var(--ease) both;
+}
+.heartbeat-tag {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.heartbeat-card {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface-2);
+  opacity: 0.78;
+}
+.heartbeat-card .assistant-body { gap: 8px; }
+.heartbeat-card .answer { font-size: 14px; color: var(--text-2); }
+
+html[data-heartbeat="off"] .msg-heartbeat { display: none !important; }
+
+/* ==========================================================================
    智能体发出的文件卡片
    ========================================================================== */
 .file-group {
