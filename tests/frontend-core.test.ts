@@ -290,6 +290,6 @@ describe('ALIVE_CORE safe markdown parser (issue #2)', () => {
     assert.ok(link, 'link token should be parsed')
     // 无论解析到的是否带尾部括号，只要以危险 scheme 开头就必须被拦截。
     assert.ok(String(link.url).toLowerCase().startsWith('javascript:'))
-    assert.equal(c.safeHref(link.url), null)
+    assert.equal(c.safeHref(link!.url!), null)
   })
 })
