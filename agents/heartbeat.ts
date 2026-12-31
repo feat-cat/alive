@@ -345,7 +345,7 @@ export async function runHeartbeat(
   const entry =
     text ||
     (toolCount > 0 ? '（这轮做了一些事，但最终没有留下文字。）' : '这一刻我什么也没想留下，只是路过。')
-  await appendLog(context, conversationId, { kind: 'heartbeat', text: entry }, { source: 'heartbeat' })
+  await appendLog(context, conversationId, { kind: 'heartbeat', text: entry })
   await appendDailySafe(context, entry)
 
   return {

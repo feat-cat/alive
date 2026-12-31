@@ -143,31 +143,11 @@ export function dateFromDay(day: string): Date | null {
 /* Store message log (tier 1: short-term context)                     */
 /* ------------------------------------------------------------------ */
 
-export interface AppendLogOptions {
-  /**
-   * Provenance marker archived into the chatlog metadata (e.g. `'heartbeat'`
-   * for a heartbeat's own assistant reply). The store row also carries it —
-   * harmless for the AI context (this is the agent's own log) — and the chatlog
-   * record exposes it to /history so the frontend can tell autonomous
-   * self-introspection replies apart from user-driven chat replies.
-   */
-  source?: string
-}
-
-export async function appendLog(
-  context: MakersContext,
-  conversationId: string,
-  entry: LogEntry,
-  options: AppendLogOptions = {},
-): Promise<void> {
+export async function appendLog(context: MakersContext, conversationId: string, entry: LogEntry): Promise<void> {
   if (!context.store) throw new Error('Store is not available in this context.')
   await persistHistory(context, conversationId, LOG_ROLE, entry.text, {
     kind: LOG_ROLE,
-    metadata: {
-      kind: LOG_METADATA_KIND,
-      logKind: entry.kind,
-      ...(options.source ? { source: options.source } : {}),
-    },
+    metadata: { kind: LOG_METADATA_KIND, logKind: entry.kind },
   })
 }
 

@@ -339,19 +339,22 @@
   }
 
   /**
-   * True when an assistant history message came from the agent's own heartbeat
-   * introspection (archive metadata `source === 'heartbeat'`) rather than a
-   * user-driven chat reply. Pure so node:test can pin it.
+   * Reusable source-label classifier for a history message. Returns a display
+   * label when the message was produced by a non-user source (heartbeat
+   * introspection, timer wake, think/dream/play logs, …), or null for ordinary
+   * user-driven chat replies. Reads `metadata.logKind` (the appendLog marker
+   * that has existed since the start) so OLD rows and future log kinds are
+   * recognised automatically without new backend fields.
    */
-  function isHeartbeatMessage(m) {
-    return !!(
-      m &&
-      typeof m === 'object' &&
-      m.role === 'assistant' &&
-      m.metadata &&
-      typeof m.metadata === 'object' &&
-      m.metadata.source === 'heartbeat'
-    );
+  function sourceLabelOf(m) {
+    if (!m || typeof m !== 'object') return null;
+    if (m.role !== 'assistant' && m.kind !== 'assistant') return null;
+    const md = m.metadata;
+    if (!md || typeof md !== 'object') return null;
+    const logKind = typeof md.logKind === 'string' ? md.logKind : '';
+    if (!logKind || logKind === 'chat') return null;
+    const LABELS = { heartbeat: '心跳', timer: '定时', think: '思考', dream: '梦', play: '自娱' };
+    return LABELS[logKind] || logKind;
   }
 
   const CORE = {
@@ -367,7 +370,7 @@
     safeHref,
     parseInline,
     markdownToBlocks,
-    isHeartbeatMessage,
+    sourceLabelOf,
     MAX_FILE_SIZE,
     MAX_IMAGE_BYTES,
   };
@@ -525,7 +528,6 @@
     root.dataset.thinking = s.thinking ? 'on' : 'off';
     root.dataset.tools = s.tools ? 'on' : 'off';
     root.dataset.summary = s.summary ? 'on' : 'off';
-    root.dataset.heartbeat = s.heartbeat ? 'on' : 'off';
 
     root.style.setProperty('--accent', accent);
     root.style.setProperty('--on-accent', onAccent(accent));
@@ -1908,16 +1910,12 @@
       }
 
       // assistant
-      if (CORE.isHeartbeatMessage(m)) {
-        // AI 独自醒来的心跳自省回复（非用户对话回复）：明显区分渲染。
-        // 保留思考 + 正文 markdown，但加独立标签、弱化视觉（复用 sys-line 风格）。
-        if (!s.heartbeat) continue;
-        appendHeartbeatAssistant(m, content, reasoning);
-        lastTurn = m.turn;
-        continue;
-      }
+      const sourceLabel = CORE.sourceLabelOf(m);
+      // "显示心跳"关闭时，不显示心跳（及任何系统来源）的回复。
+      if (sourceLabel && sourceLabel === '心跳' && !s.heartbeat) continue;
       if (reasoning && s.thinking) {
         const a = createAssistant();
+        if (sourceLabel) setSourceLabel(a, sourceLabel);
         const t = ensureThinking(a);
         t.text.textContent = reasoning;
         t.label.textContent = '已思考';
@@ -1933,7 +1931,7 @@
         a.finalized = true;
         withAutoScroll(() => el.messages.appendChild(a.root));
       } else if (content) {
-        appendHistoryAssistant(content);
+        appendHistoryAssistant(content, sourceLabel);
       }
       lastTurn = m.turn;
     }
@@ -1952,8 +1950,18 @@
     el.messages.appendChild(wrap);
   }
 
-  function appendHistoryAssistant(content) {
+  /** 在助手消息顶部加来源标签（心跳 / 定时 / 系统等），内容本身正常渲染。 */
+  function setSourceLabel(a, label) {
+    const tag = document.createElement('div');
+    tag.className = 'msg-source-tag';
+    tag.textContent = `💓 ${label}`;
+    a.root.insertBefore(tag, a.body);
+    return tag;
+  }
+
+  function appendHistoryAssistant(content, sourceLabel) {
     const a = createAssistant();
+    if (sourceLabel) setSourceLabel(a, sourceLabel);
     const answer = ensureAnswer(a);
     a.plainParagraphs = String(content).split('\n');
     a.paragraphs = [];
@@ -1961,42 +1969,6 @@
     a.finalized = true;
     buildActions(a, 'done');
     el.messages.appendChild(a.root);
-  }
-
-  /**
-   * 渲染一条「心跳自省」回复（AI 独自醒来时的输出，非用户对话回复）。
-   * 保留与普通回复一致的思考/正文/markdown，但整体弱化为独立样式：
-   * “💓 心跳自省”标签 + 灰底卡片、半透明，与对话回复明显区分。
-   */
-  function appendHeartbeatAssistant(m, content, reasoning) {
-    const wrap = document.createElement('div');
-    wrap.className = 'msg-heartbeat';
-
-    const tag = document.createElement('div');
-    tag.className = 'heartbeat-tag';
-    tag.textContent = '💓 心跳自省';
-
-    const card = document.createElement('div');
-    card.className = 'heartbeat-card';
-
-    // 复用普通助手的思考/正文渲染逻辑，但只取内部结构（不挂 root/actions）。
-    const a = createAssistant();
-    if (reasoning) {
-      const t = ensureThinking(a);
-      t.text.textContent = reasoning;
-      t.label.textContent = '已思考';
-      t.done = true;
-      setThinkingOpen(t, false);
-    }
-    if (content) {
-      const answer = ensureAnswer(a);
-      a.plainParagraphs = String(content).split('\n');
-      a.paragraphs = [];
-      setAnswerMarkdown(a, String(content));
-    }
-    card.appendChild(a.body);
-    wrap.append(tag, card);
-    el.messages.appendChild(wrap);
   }
 
   function appendToolHistoryRow(m) {
