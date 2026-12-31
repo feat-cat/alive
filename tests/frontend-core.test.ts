@@ -23,7 +23,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // The JS bundle is plain browser code outside the TS scope; cast its module and
 // the global it sets so strict typing passes without dragging it into tsconfig.
 // @ts-ignore - plain browser JS side effect: sets globalThis.ALIVE_CORE
-await import('../public/app.js')
+await import('../public/web/app.js')
 const core = (globalThis as unknown as { ALIVE_CORE: unknown }).ALIVE_CORE as AliveCore
 
 interface AliveCore {
