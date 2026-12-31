@@ -1911,11 +1911,10 @@
 
       // assistant
       const sourceLabel = CORE.sourceLabelOf(m);
-      // "显示心跳"关闭时，不显示心跳（及任何系统来源）的回复。
-      if (sourceLabel && sourceLabel === '心跳' && !s.heartbeat) continue;
+      // "显示心跳"关闭时，不显示心跳来源的回复（内容仍正常渲染，仅开关控制）。
+      if (sourceLabel === '心跳' && !s.heartbeat) continue;
       if (reasoning && s.thinking) {
         const a = createAssistant();
-        if (sourceLabel) setSourceLabel(a, sourceLabel);
         const t = ensureThinking(a);
         t.text.textContent = reasoning;
         t.label.textContent = '已思考';
@@ -1931,7 +1930,7 @@
         a.finalized = true;
         withAutoScroll(() => el.messages.appendChild(a.root));
       } else if (content) {
-        appendHistoryAssistant(content, sourceLabel);
+        appendHistoryAssistant(content);
       }
       lastTurn = m.turn;
     }
@@ -1950,18 +1949,8 @@
     el.messages.appendChild(wrap);
   }
 
-  /** 在助手消息顶部加来源标签（心跳 / 定时 / 系统等），内容本身正常渲染。 */
-  function setSourceLabel(a, label) {
-    const tag = document.createElement('div');
-    tag.className = 'msg-source-tag';
-    tag.textContent = `💓 ${label}`;
-    a.root.insertBefore(tag, a.body);
-    return tag;
-  }
-
-  function appendHistoryAssistant(content, sourceLabel) {
+  function appendHistoryAssistant(content) {
     const a = createAssistant();
-    if (sourceLabel) setSourceLabel(a, sourceLabel);
     const answer = ensureAnswer(a);
     a.plainParagraphs = String(content).split('\n');
     a.paragraphs = [];
@@ -1996,7 +1985,7 @@
 
     const prefix = document.createElement('span');
     prefix.className = 'sys-prefix';
-    prefix.textContent = kind === 'heartbeat' ? '💓 心跳' : kind === 'summary' ? '摘要' : kind === 'dnd-blocked' ? '免打扰' : kind;
+    prefix.textContent = kind === 'heartbeat' ? '心跳' : kind === 'summary' ? '摘要' : kind === 'dnd-blocked' ? '免打扰' : kind;
 
     const summary = document.createElement('span');
     summary.className = 'sys-summary';

@@ -1394,26 +1394,30 @@ html[data-summary="off"] .summary { display: none !important; }
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-3);
-  opacity: .72;
 }
 .sys-line .sys-head {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 4px 10px;
-  border: 0;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
   border-radius: 999px;
-  background: transparent;
+  background: var(--surface-2);
   font: inherit;
-  color: inherit;
+  color: var(--text-2);
   text-align: left;
   cursor: pointer;
   transition: background-color 160ms var(--ease), color 160ms var(--ease);
 }
-.sys-line .sys-head:hover { background: var(--surface-2); color: var(--text-2); }
+.sys-line .sys-head:hover { background: var(--surface-1); color: var(--text-1); border-color: var(--accent); }
 .sys-line .sys-head:focus-visible { box-shadow: var(--focus-ring); }
-.sys-line .sys-prefix { flex: none; white-space: nowrap; }
+.sys-line .sys-prefix {
+  flex: none;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--accent);
+}
 .sys-line .sys-summary {
   min-width: 0;
   overflow: hidden;
