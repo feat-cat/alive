@@ -82,7 +82,8 @@ export async function browserFetchTool(context: MakersContext, args: Record<stri
     const url = typeof args.url === 'string' ? args.url.trim() : ''
     if (!url) return { content: 'browser_fetch requires a non-empty "url".', isError: true }
     const browser = requireBrowser(context)
-    const result = await browser.fetch(url)
+    // The platform browser API exposes `goto` for navigation (not `fetch`).
+    const result = await browser.goto(url)
     const text = stringifyResult(result)
     // Prefer to summarize title/url first when the payload is object-like, so the
     // AI sees the page identity even when the HTML is huge and gets clamped.

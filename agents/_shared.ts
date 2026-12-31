@@ -254,7 +254,7 @@ export interface SandboxCommandResult {
  */
 export interface BrowserLike {
   /** Navigate to a URL in a real browser; returns rendered page metadata + HTML. */
-  fetch(url: string): Promise<unknown>
+  goto(url: string): Promise<unknown>
   /** Screenshot the current page (or `url`), returning `{ base64Image }` when available. */
   screenshot(url?: string, fullPage?: boolean): Promise<unknown>
   /** Click an element by CSS selector on the current page. */

@@ -24,7 +24,7 @@ import { makeContext, makeMockBlobStore, type MockBlobStore } from './_helpers.t
 /** A fake `context.sandbox.browser` whose calls are recorded for assertions. */
 interface FakeBrowser {
   calls: string[]
-  fetch: () => Promise<unknown>
+  goto: () => Promise<unknown>
   screenshot: () => Promise<unknown>
   click: () => Promise<unknown>
   type: () => Promise<unknown>
@@ -32,7 +32,7 @@ interface FakeBrowser {
 }
 
 function makeFakeBrowser(handlers: {
-  fetch?: () => unknown
+  goto?: () => unknown
   screenshot?: () => unknown
   click?: () => unknown
   type?: () => unknown
@@ -41,9 +41,9 @@ function makeFakeBrowser(handlers: {
   const calls: string[] = []
   return {
     calls,
-    fetch: async () => {
-      calls.push('fetch')
-      return handlers.fetch?.() ?? { url: 'https://example.com', title: 'Example', html: '<p>hi</p>' }
+    goto: async () => {
+      calls.push('goto')
+      return handlers.goto?.() ?? { url: 'https://example.com', title: 'Example', html: '<p>hi</p>' }
     },
     screenshot: async () => {
       calls.push('screenshot')
@@ -156,13 +156,13 @@ describe('browser tools registration (buildTools)', () => {
 describe('browser tool executors', () => {
   test('browserFetchTool returns rendered title/url/html (clamped)', async () => {
     const fake = makeFakeBrowser({
-      fetch: () => ({ url: 'https://example.com/x', title: 'My SPA', html: '<h1>loaded</h1>' }),
+      goto: () => ({ url: 'https://example.com/x', title: 'My SPA', html: '<h1>loaded</h1>' }),
     })
     const result = await browserFetchTool(contextWithBrowser(fake), { url: 'https://example.com/x' })
     assert.equal(result.isError, undefined)
     assert.match(result.content, /标题：My SPA/)
     assert.match(result.content, /loaded/)
-    assert.ok(fake.calls.includes('fetch'))
+    assert.ok(fake.calls.includes('goto'))
   })
 
   test('browserFetchTool requires a url', async () => {
@@ -172,7 +172,7 @@ describe('browser tool executors', () => {
   })
 
   test('browserFetchTool clamps very long HTML to the context budget', async () => {
-    const fake = makeFakeBrowser({ fetch: () => ({ url: 'u', title: 't', html: 'A'.repeat(10_000) }) })
+    const fake = makeFakeBrowser({ goto: () => ({ url: 'u', title: 't', html: 'A'.repeat(10_000) }) })
     const result = await browserFetchTool(contextWithBrowser(fake), { url: 'https://x' })
     assert.equal(result.isError, undefined)
     assert.ok(result.content.length < 4_500, 'long HTML is truncated')
