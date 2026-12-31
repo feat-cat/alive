@@ -191,7 +191,7 @@ function enumOrError<T extends readonly string[]>(
   argName: string,
   allowed: T,
 ): { ok: true; value: string | undefined } | { ok: false; message: string } {
-  if (value === undefined) return { ok: true, value: undefined }
+  if (value === undefined || value === '') return { ok: true, value: undefined }
   if (typeof value !== 'string' || !allowed.includes(value)) {
     return { ok: false, message: `Tool "web_search" requires "${argName}" to be one of ${allowed.join(', ')}.` }
   }
@@ -375,15 +375,14 @@ export async function executeWebSearch(
     const timeRange = enumOrError(args.time_range, 'time_range', TIME_RANGES)
     if (!timeRange.ok) return { content: timeRange.message, isError: true }
     for (const argName of ['start_date', 'end_date'] as const) {
-      if (args[argName] !== undefined && typeof args[argName] !== 'string') {
+      const v = args[argName]
+      if (v !== undefined && v !== '' && typeof v !== 'string') {
         return { content: `Tool "web_search" requires "${argName}" to be a string (YYYY-MM-DD).`, isError: true }
       }
     }
     if (timeRange.value !== undefined && (args.start_date !== undefined || args.end_date !== undefined)) {
-      return {
-        content: 'Tool "web_search" cannot combine "time_range" with "start_date"/"end_date": they are mutually exclusive time filters.',
-        isError: true,
-      }
+      if (args.start_date !== undefined && args.start_date !== '') return { content: 'Tool "web_search" cannot combine "time_range" with "start_date"/"end_date": they are mutually exclusive time filters.', isError: true }
+      if (args.end_date !== undefined && args.end_date !== '') return { content: 'Tool "web_search" cannot combine "time_range" with "start_date"/"end_date": they are mutually exclusive time filters.', isError: true }
     }
     const includeDomains = stringListOrError(args.include_domains, 'include_domains')
     if (!includeDomains.ok) return { content: includeDomains.message, isError: true }

@@ -61,6 +61,21 @@ describe('executeWebSearch time filters', () => {
     assert.equal(datesOnly.isError, undefined)
     assert.ok(!datesOnly.content.includes('mutually exclusive'), 'dates alone are not a mutual-exclusion error')
   })
+
+  test('empty-string time filters are treated as unset, not validation errors', async () => {
+    // The model frequently fills optional args with "" — those must behave like
+    // "not provided": no enum error, no mutual-exclusion error, search proceeds.
+    mock.method(globalThis, 'fetch', async () => anySearchResponse())
+
+    const allEmpty = await executeWebSearch('', { query: 'x', time_range: '', start_date: '', end_date: '' })
+    assert.equal(allEmpty.isError, undefined)
+    assert.ok(!allEmpty.content.includes('one of day'), 'empty time_range is not an enum error')
+    assert.ok(!allEmpty.content.includes('mutually exclusive'), 'empty dates do not trip mutual-exclusion')
+
+    const emptyRangeWithDates = await executeWebSearch('', { query: 'x', time_range: '', start_date: '2026-09-01' })
+    assert.equal(emptyRangeWithDates.isError, undefined)
+    assert.ok(!emptyRangeWithDates.content.includes('mutually exclusive'), 'empty time_range + real date is fine')
+  })
 })
 
 describe('executeWebSearch via AnySearch (anonymous, no key)', () => {

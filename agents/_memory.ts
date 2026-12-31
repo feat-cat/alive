@@ -381,7 +381,7 @@ export async function recordToolCalls(
   for (const record of toolResults) {
     await persistHistory(context, conversationId, 'assistant', formatToolRecord(record), {
       kind: 'tool',
-      metadata: { kind: 'tool', toolName: record.name },
+      metadata: { kind: 'tool', toolName: record.name, toolArgs: record.args ?? {} },
       turn: options.turn,
     })
     recorded += 1

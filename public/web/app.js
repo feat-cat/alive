@@ -1962,7 +1962,17 @@
 
   function appendToolHistoryRow(m) {
     const name = (m.metadata && m.metadata.toolName) || 'tool';
-    const spec = { title: `工具调用 · ${name}`, args: '', result: typeof m.content === 'string' ? m.content : '', icon: 'search' };
+    // Structured args (new records) or parsed from the text line (older rows).
+    let args = '';
+    const md = m.metadata && typeof m.metadata === 'object' ? m.metadata : {};
+    if (md.toolArgs && typeof md.toolArgs === 'object') {
+      try { args = JSON.stringify(md.toolArgs); } catch { args = ''; }
+    }
+    if (!args && typeof m.content === 'string') {
+      const hit = /参数=(\{.*?\})(?:\n|$)/.exec(m.content);
+      if (hit) args = hit[1];
+    }
+    const spec = { title: `工具调用 · ${name}`, args, result: typeof m.content === 'string' ? m.content : '', icon: 'search' };
     const row = createToolRow(spec);
     row.setDone();
     const g = document.createElement('div');
