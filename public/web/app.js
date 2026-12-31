@@ -208,6 +208,136 @@
     });
   }
 
+  // -------------------------------------------------------------------------
+  // 安全 Markdown 渲染（纯函数：解析与链接消毒不依赖 DOM，node:test 可测）
+  // 只支持安全子集：粗体/斜体/行内代码/代码块/标题/列表/链接/引用/分隔线。
+  // 渲染阶段只用 createElement + textContent 构建 DOM，绝不 innerHTML 拼原文。
+  // -------------------------------------------------------------------------
+  function safeHref(url) {
+    if (typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:')) return trimmed;
+    if (lower.startsWith('#')) return trimmed; // 页内锚点
+    // 无 scheme 的相对路径放行；带危险 scheme（javascript:/data:/vbscript: 等）一律拦截。
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
+    return null;
+  }
+
+  /** 解析行内 token：粗体/斜体/行内代码/链接/纯文本。返回 token 数组。 */
+  function parseInline(src) {
+    const out = [];
+    let buffer = '';
+    const flush = () => { if (buffer) { out.push({ t: 'text', v: buffer }); buffer = ''; } };
+    let i = 0;
+    const n = src.length;
+    while (i < n) {
+      const ch = src[i];
+      if (ch === '`') {
+        const close = src.indexOf('`', i + 1);
+        if (close !== -1) { flush(); out.push({ t: 'code', v: src.slice(i + 1, close) }); i = close + 1; continue; }
+      }
+      if (ch === '*' && src[i + 1] === '*') {
+        const close = src.indexOf('**', i + 2);
+        if (close !== -1) { flush(); out.push({ t: 'strong', children: parseInline(src.slice(i + 2, close)) }); i = close + 2; continue; }
+      }
+      if (ch === '*' && src[i + 1] !== '*') {
+        const close = src.indexOf('*', i + 1);
+        if (close !== -1) { flush(); out.push({ t: 'em', children: parseInline(src.slice(i + 1, close)) }); i = close + 1; continue; }
+      }
+      if (ch === '_' && src[i + 1] !== '_') {
+        const close = src.indexOf('_', i + 1);
+        if (close !== -1) { flush(); out.push({ t: 'em', children: parseInline(src.slice(i + 1, close)) }); i = close + 1; continue; }
+      }
+      if (ch === '[') {
+        const closeB = src.indexOf(']', i + 1);
+        if (closeB !== -1 && src[closeB + 1] === '(') {
+          const closeP = src.indexOf(')', closeB + 2);
+          if (closeP !== -1) {
+            const label = src.slice(i + 1, closeB);
+            const url = src.slice(closeB + 2, closeP);
+            flush();
+            out.push({ t: 'link', url, children: parseInline(label) });
+            i = closeP + 1;
+            continue;
+          }
+        }
+      }
+      buffer += ch;
+      i++;
+    }
+    flush();
+    return out;
+  }
+
+  const MD_BLOCK_START = /^\s*(#{1,6}\s|```|~~~|>|[-*+]\s|\d+\.\s)/;
+  const MD_HR_RE = /^\s*(-{3,}|\*{3,}|_{3,})\s*$/;
+
+  function isBlockStart(line) {
+    return MD_BLOCK_START.test(line) || MD_HR_RE.test(line);
+  }
+
+  /** 解析 Markdown 为块结构树（纯对象，供 DOM 渲染器消费）。 */
+  function markdownToBlocks(md) {
+    if (md == null) md = '';
+    const lines = String(md).split(/\r?\n/);
+    const blocks = [];
+    let i = 0;
+    const n = lines.length;
+    while (i < n) {
+      const line = lines[i];
+      const fence = line.match(/^\s*(```+|~~~+)/);
+      if (fence) {
+        const mark = fence[1];
+        const lang = line.slice(line.indexOf(mark) + mark.length).trim();
+        const code = [];
+        i++;
+        while (i < n && !/^\s*(```+|~~~+)\s*$/.test(lines[i])) { code.push(lines[i]); i++; }
+        i++; // 跳过闭合围栏
+        blocks.push({ type: 'code', lang, code: code.join('\n') });
+        continue;
+      }
+      const heading = line.match(/^(\s{0,3})(#{1,6})\s+(.*)$/);
+      if (heading) {
+        blocks.push({ type: 'heading', level: heading[2].length, children: parseInline(heading[3]) });
+        i++;
+        continue;
+      }
+      if (MD_HR_RE.test(line)) { blocks.push({ type: 'hr' }); i++; continue; }
+      if (/^\s*>\s?/.test(line)) {
+        const quote = [];
+        while (i < n && /^\s*>\s?/.test(lines[i])) { quote.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
+        blocks.push({ type: 'blockquote', blocks: markdownToBlocks(quote.join('\n')) });
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < n && /^\s*[-*+]\s+/.test(lines[i])) {
+          items.push({ type: 'item', children: parseInline(lines[i].replace(/^\s*[-*+]\s+/, '')) });
+          i++;
+        }
+        blocks.push({ type: 'list', ordered: false, items });
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < n && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push({ type: 'item', children: parseInline(lines[i].replace(/^\s*\d+\.\s+/, '')) });
+          i++;
+        }
+        blocks.push({ type: 'list', ordered: true, items });
+        continue;
+      }
+      if (line.trim() === '' || isBlockStart(line)) { i++; continue; }
+      // 段落：合并连续文本行直到空行或新块起点。
+      const para = [];
+      while (i < n && lines[i].trim() !== '' && !isBlockStart(lines[i])) { para.push(lines[i]); i++; }
+      if (para.length) blocks.push({ type: 'paragraph', children: parseInline(para.join('\n')) });
+    }
+    return blocks;
+  }
+
   const CORE = {
     parseSSEChunk,
     parseSSELine,
@@ -218,6 +348,9 @@
     generateConversationId,
     fileToDataURL,
     buildRequestBody,
+    safeHref,
+    parseInline,
+    markdownToBlocks,
     MAX_FILE_SIZE,
     MAX_IMAGE_BYTES,
   };
@@ -395,6 +528,8 @@
 
     el.swatches.querySelectorAll('.swatch[data-color]').forEach((btn) => {
       const hex = THEME_COLORS[btn.dataset.color];
+      // 显式设定 --c（预设色）与对勾颜色，保证 5 个预设色板始终正确显示。
+      btn.style.setProperty('--c', hex);
       btn.style.color = onAccent(hex);
       btn.setAttribute('aria-checked', btn.dataset.color === s.themeColor ? 'true' : 'false');
     });
@@ -877,36 +1012,75 @@
     return sp;
   }
 
+  /** 折叠/展开工具卡片（默认折叠，头部为按钮，支持键盘操作，ARIA 齐全）。 */
   function createToolRow(spec) {
     const row = document.createElement('div');
     row.className = 'tool-row is-pending';
     row.setAttribute('role', 'listitem');
 
-    const icon = document.createElement('div');
+    // 头部按钮：icon + 标题 + 状态 + 折叠箭头。
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'tool-head';
+    head.setAttribute('aria-expanded', 'false');
+    head.setAttribute('aria-controls', '');
+
+    const icon = document.createElement('span');
     icon.className = 'tool-icon';
     icon.appendChild(iconEl(spec.icon || 'search', 16));
 
-    const main = document.createElement('div');
-    main.className = 'tool-main';
-    const title = document.createElement('div');
+    const title = document.createElement('span');
     title.className = 'tool-title';
     title.textContent = spec.title;
-    const args = document.createElement('div');
-    args.className = 'tool-args';
-    args.textContent = spec.args;
-    const result = document.createElement('div');
-    result.className = 'tool-result';
-    main.append(title, args, result);
 
-    const status = document.createElement('div');
+    const status = document.createElement('span');
     status.className = 'tool-status';
-    const pending = document.createElement('span');
-    pending.className = 'tool-pending';
-    pending.setAttribute('aria-hidden', 'true');
-    status.appendChild(pending);
 
-    row.append(icon, main, status);
+    const chev = iconEl('chevron');
+    chev.classList.add('tool-chev');
+    chev.setAttribute('aria-hidden', 'true');
+
+    head.append(icon, title, status, chev);
+
+    // 可折叠正文：入参（输入）与输出分区。
+    const body = document.createElement('div');
+    body.className = 'tool-body';
+    const bodyInner = document.createElement('div');
+    bodyInner.className = 'tool-body-inner';
+    const bodyPad = document.createElement('div');
+    bodyPad.className = 'tool-body-pad';
+
+    const argsWrap = document.createElement('div');
+    argsWrap.className = 'tool-sec tool-args-sec';
+    const argsLabel = document.createElement('div');
+    argsLabel.className = 'tool-sec-label';
+    argsLabel.textContent = '入参';
+    const args = document.createElement('pre');
+    args.className = 'tool-args';
+    args.textContent = spec.args || '（无参数）';
+    argsWrap.append(argsLabel, args);
+
+    const resultWrap = document.createElement('div');
+    resultWrap.className = 'tool-sec tool-result-sec';
+    const resultLabel = document.createElement('div');
+    resultLabel.className = 'tool-sec-label';
+    resultLabel.textContent = '输出';
+    const result = document.createElement('pre');
+    result.className = 'tool-result';
+    result.textContent = spec.result || '（等待结果）';
+    resultWrap.append(resultLabel, result);
+
+    bodyPad.append(argsWrap, resultWrap);
+    bodyInner.appendChild(bodyPad);
+    body.appendChild(bodyInner);
+
+    row.append(head, body);
     row.setAttribute('aria-label', `${spec.title}，等待中`);
+
+    head.addEventListener('click', () => {
+      const open = row.classList.toggle('is-open');
+      head.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
 
     const api = {
       row,
@@ -915,6 +1089,10 @@
         row.classList.remove('is-pending', 'is-done', 'is-cancelled');
         row.classList.add('is-running');
         status.replaceChildren(makeSpinner());
+        const t = document.createElement('span');
+        t.className = 'tool-status-text';
+        t.textContent = '运行中';
+        status.appendChild(t);
         row.setAttribute('aria-label', `${spec.title}，运行中`);
       },
       setDone() {
@@ -924,7 +1102,8 @@
         c.className = 'tool-check';
         c.appendChild(iconEl('check'));
         status.replaceChildren(c);
-        result.textContent = spec.result;
+        if (spec.result) result.textContent = spec.result;
+        resultLabel.textContent = spec.result ? '输出' : '无结果';
         row.setAttribute('aria-label', `${spec.title}，已完成`);
       },
       setCancelled() {
@@ -1396,30 +1575,109 @@
   /** 追加流式文本到正文（保持段落结构）。 */
   function appendStreamText(answer, a, chunk) {
     if (!chunk) return;
-    // 拆成行，逐行追加到现有段落。
+    // 把流式原文累积为“按行拆分”的 plainParagraphs（join 可还原 markdown 原文供复制/重渲染）。
     const lines = chunk.split('\n');
-    let last = a.paragraphs[a.paragraphs.length - 1];
-    const ensurePara = () => {
-      if (!last) {
-        const p = document.createElement('p');
-        answer.appendChild(p);
-        a.paragraphs.push(p);
-        a.plainParagraphs.push('');
-        last = p;
-      }
-      return last;
-    };
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (i > 0) {
-        // 换行：结束当前段落，开始新段落
-        last = null;
-        ensurePara();
-      }
-      const p = ensurePara();
-      p.insertAdjacentText('beforeend', line);
-      a.plainParagraphs[a.paragraphs.length - 1] = (a.plainParagraphs[a.paragraphs.length - 1] || '') + line;
+      // 首段初始为空字符串占位；跨行追加到最后一个元素。
+      if (a.plainParagraphs.length === 0) a.plainParagraphs.push('');
+      const last = a.plainParagraphs.length - 1;
+      a.plainParagraphs[last] = (a.plainParagraphs[last] || '') + lines[i];
+      if (i < lines.length - 1) a.plainParagraphs.push('');
     }
+    // 每次流式增量都用累积的 markdown 原文整体安全重渲染（增量重建正文，保留原始分隔）。
+    setAnswerMarkdown(a, a.plainParagraphs.join('\n'));
+  }
+
+  /** 用安全 Markdown 渲染器重建正文（只 createElement/textContent，绝不 innerHTML 拼原文）。 */
+  function setAnswerMarkdown(a, text) {
+    const answer = ensureAnswer(a);
+    renderMarkdownInto(answer, markdownToBlocks(text), document);
+  }
+
+  /** 把 Markdown 块树渲染进容器。链接做协议消毒，仅白名单 scheme 才可点击。 */
+  function renderMarkdownInto(container, blocks, doc) {
+    container.replaceChildren();
+    for (const b of blocks) {
+      const el = doc.createElement(markdownBlockTag(b));
+      el.className = 'md-block ' + 'md-' + b.type + (b.type === 'heading' ? ' md-h-' + Math.max(2, Math.min(6, b.level)) : '');
+      switch (b.type) {
+        case 'heading':
+          appendMarkdownInline(el, b.children, doc);
+          break;
+        case 'code':
+          el.textContent = b.code;
+          break;
+        case 'hr':
+          break;
+        case 'blockquote':
+          renderMarkdownInto(el, b.blocks, doc);
+          break;
+        case 'list':
+          for (const it of b.items) {
+            const li = doc.createElement('li');
+            appendMarkdownInline(li, it.children, doc);
+            el.appendChild(li);
+          }
+          break;
+        case 'paragraph':
+          appendMarkdownInline(el, b.children, doc);
+          break;
+      }
+      container.appendChild(el);
+    }
+  }
+
+  function markdownBlockTag(b) {
+    switch (b.type) {
+      case 'heading': return 'h' + Math.max(2, Math.min(6, b.level));
+      case 'code': return 'pre';
+      case 'blockquote': return 'blockquote';
+      case 'list': return b.ordered ? 'ol' : 'ul';
+      default: return 'p';
+    }
+  }
+
+  /** 追加行内 token 到父节点；纯文本里的换行渲染为 <br>。 */
+  function appendMarkdownInline(parent, tokens, doc) {
+    for (const tok of tokens || []) {
+      if (tok.t === 'text') {
+        appendTextWithBreaks(parent, tok.v, doc);
+      } else if (tok.t === 'strong') {
+        const el = doc.createElement('strong');
+        appendMarkdownInline(el, tok.children, doc);
+        parent.appendChild(el);
+      } else if (tok.t === 'em') {
+        const el = doc.createElement('em');
+        appendMarkdownInline(el, tok.children, doc);
+        parent.appendChild(el);
+      } else if (tok.t === 'code') {
+        const el = doc.createElement('code');
+        el.textContent = tok.v;
+        parent.appendChild(el);
+      } else if (tok.t === 'link') {
+        const url = safeHref(tok.url);
+        if (url == null) {
+          // 危险协议：仅以纯文本展示链接地址，不生成可点击链接。
+          const s = doc.createElement('span');
+          s.textContent = tok.url;
+          parent.appendChild(s);
+        } else {
+          const a = doc.createElement('a');
+          a.href = url;
+          if (/^https?:/i.test(url)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+          appendMarkdownInline(a, tok.children, doc);
+          parent.appendChild(a);
+        }
+      }
+    }
+  }
+
+  function appendTextWithBreaks(parent, text, doc) {
+    const parts = String(text).split('\n');
+    parts.forEach((p, idx) => {
+      if (idx > 0) parent.appendChild(doc.createElement('br'));
+      if (p) { const s = doc.createElement('span'); s.textContent = p; parent.appendChild(s); }
+    });
   }
 
   function appendDeclined(a, content) {
@@ -1478,13 +1736,10 @@
 
       if (reply) {
         const answer = ensureAnswer(a);
-        for (const pText of String(reply).split('\n')) {
-          const p = document.createElement('p');
-          p.textContent = pText;
-          answer.appendChild(p);
-          a.paragraphs.push(p);
-          a.plainParagraphs.push(pText);
-        }
+        // 记录原文（供复制），并以安全 Markdown 渲染。
+        a.plainParagraphs = String(reply).split('\n');
+        a.paragraphs = [];
+        setAnswerMarkdown(a, String(reply));
       }
 
       if (s.summary && Array.isArray(data.summary) && data.summary.length) {
@@ -1645,13 +1900,9 @@
         withAutoScroll(() => { a.body.appendChild(t.wrap); });
         if (content) {
           const answer = ensureAnswer(a);
-          for (const pText of String(content).split('\n')) {
-            const p = document.createElement('p');
-            p.textContent = pText;
-            answer.appendChild(p);
-            a.paragraphs.push(p);
-            a.plainParagraphs.push(pText);
-          }
+          a.plainParagraphs = String(content).split('\n');
+          a.paragraphs = [];
+          setAnswerMarkdown(a, String(content));
         }
         a.finalized = true;
         withAutoScroll(() => el.messages.appendChild(a.root));
@@ -1678,13 +1929,9 @@
   function appendHistoryAssistant(content) {
     const a = createAssistant();
     const answer = ensureAnswer(a);
-    for (const pText of String(content).split('\n')) {
-      const p = document.createElement('p');
-      p.textContent = pText;
-      answer.appendChild(p);
-      a.paragraphs.push(p);
-      a.plainParagraphs.push(pText);
-    }
+    a.plainParagraphs = String(content).split('\n');
+    a.paragraphs = [];
+    setAnswerMarkdown(a, String(content));
     a.finalized = true;
     buildActions(a, 'done');
     el.messages.appendChild(a.root);
@@ -1702,17 +1949,55 @@
     el.messages.appendChild(g);
   }
 
+  /** 弱化的系统行（心跳 / 摘要 / 免打扰）：居中、小字、半透明，可折叠展开看全文。 */
   function appendSystemRow(kind, content) {
+    const text = typeof content === 'string' ? content : (content ? JSON.stringify(content) : '');
     const row = document.createElement('div');
-    row.className = 'system-row ' + kind;
-    const label = document.createElement('span');
-    label.className = 'system-label';
-    label.textContent = kind === 'heartbeat' ? '心跳' : kind === 'summary' ? '摘要' : kind === 'dnd-blocked' ? '免打扰' : kind;
-    const text = document.createElement('span');
-    text.className = 'system-text';
-    text.textContent = content;
-    row.append(label, text);
+    row.className = 'sys-line sys-' + kind;
+
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'sys-head';
+    head.setAttribute('aria-expanded', 'false');
+
+    const prefix = document.createElement('span');
+    prefix.className = 'sys-prefix';
+    prefix.textContent = kind === 'heartbeat' ? '💓 心跳' : kind === 'summary' ? '摘要' : kind === 'dnd-blocked' ? '免打扰' : kind;
+
+    const summary = document.createElement('span');
+    summary.className = 'sys-summary';
+    summary.textContent = sysFirstLine(text);
+
+    const chev = iconEl('chevron');
+    chev.classList.add('sys-chev');
+    chev.setAttribute('aria-hidden', 'true');
+
+    head.append(prefix, summary, chev);
+
+    const body = document.createElement('div');
+    body.className = 'sys-body';
+    const bodyInner = document.createElement('div');
+    bodyInner.className = 'sys-body-inner';
+    const full = document.createElement('div');
+    full.className = 'sys-text';
+    full.textContent = text;
+    bodyInner.appendChild(full);
+    body.appendChild(bodyInner);
+
+    row.append(head, body);
+    head.addEventListener('click', () => {
+      const open = row.classList.toggle('is-open');
+      head.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
     el.messages.appendChild(row);
+  }
+
+  /** 取首行作为折叠摘要，超长加省略号。 */
+  function sysFirstLine(t) {
+    const s = String(t);
+    const nl = s.indexOf('\n');
+    if (nl === -1) return s;
+    return s.slice(0, nl) + (s.length > nl ? '…' : '');
   }
 
   // -------------------------------------------------------------------------

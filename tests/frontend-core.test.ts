@@ -26,6 +26,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 await import('../public/web/app.js')
 const core = (globalThis as unknown as { ALIVE_CORE: unknown }).ALIVE_CORE as AliveCore
 
+interface InlineToken {
+  t: string
+  v?: string
+  url?: string
+  children?: InlineToken[]
+}
+
+interface MarkdownBlock {
+  type: string
+  level?: number
+  lang?: string
+  code?: string
+  items?: Array<{ type: string; children?: InlineToken[] }>
+  blocks?: MarkdownBlock[]
+  children?: InlineToken[]
+  ordered?: boolean
+}
+
 interface AliveCore {
   parseSSE: (text: string) => Array<Record<string, unknown>>
   parseSSELine: (raw: string) => Record<string, unknown>
@@ -38,6 +56,9 @@ interface AliveCore {
     attachments: Array<Record<string, unknown>>,
     toDataUrl?: (att: Record<string, unknown>) => Promise<string>,
   ) => Promise<{ message: string; images?: string[]; files?: Array<{ name: string; type: string; data: string }> }>
+  safeHref: (url: string) => string | null
+  parseInline: (src: string) => InlineToken[]
+  markdownToBlocks: (md: string) => MarkdownBlock[]
 }
 
 describe('edgeone.json agents.timeout', () => {
@@ -215,5 +236,60 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
       { name: 'note.md', type: 'text/markdown', data: 'data:text/markdown;base64,MD' },
       { name: 'no-url', type: '', data: 'data:text/plain;base64,AAAA' },
     ])
+  })
+})
+
+describe('ALIVE_CORE safe markdown parser (issue #2)', () => {
+  test('safeHref blocks dangerous schemes but allows safe ones', async () => {
+    const c = await core
+    assert.equal(c.safeHref('https://example.com/a'), 'https://example.com/a')
+    assert.equal(c.safeHref('http://x.dev'), 'http://x.dev')
+    assert.equal(c.safeHref('mailto:a@b.co'), 'mailto:a@b.co')
+    assert.equal(c.safeHref('#frag'), '#frag')
+    assert.equal(c.safeHref('/rel/path'), '/rel/path')
+    // 危险协议必须拦截（返回 null → 渲染成纯文本，绝不可点击）。
+    assert.equal(c.safeHref('javascript:alert(1)'), null)
+    assert.equal(c.safeHref('JaVaScRiPt:alert(1)'), null)
+    assert.equal(c.safeHref('data:text/html,<script>'), null)
+    assert.equal(c.safeHref('vbscript:x'), null)
+    assert.equal(c.safeHref(''), null)
+  })
+
+  test('markdownToBlocks parses bold/italic/inline-code/link inline tokens', async () => {
+    const c = await core
+    const blocks = c.markdownToBlocks('hello **bold** *em* `code` [link](https://x.dev)')
+    assert.equal(blocks.length, 1)
+    assert.equal(blocks[0].type, 'paragraph')
+    const kids = blocks[0].children as InlineToken[]
+    const kinds = kids.map((t) => t.t)
+    assert.deepEqual(kinds, ['text', 'strong', 'text', 'em', 'text', 'code', 'text', 'link'])
+    const link = kids.find((t) => t.t === 'link')
+    assert.equal(link?.url, 'https://x.dev')
+    const strong = kids.find((t) => t.t === 'strong')
+    assert.equal((strong?.children?.[0] as InlineToken)?.v, 'bold')
+  })
+
+  test('markdownToBlocks parses headings, code fences, lists, quote, hr', async () => {
+    const c = await core
+    const md = '## Title\n\n```js\nconst a = 1\n```\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted\n\n---'
+    const blocks = c.markdownToBlocks(md)
+    const types = blocks.map((b) => b.type)
+    assert.deepEqual(types, ['heading', 'code', 'list', 'list', 'blockquote', 'hr'])
+    assert.equal(blocks[0].level, 2)
+    assert.equal((blocks[1] as MarkdownBlock).code, 'const a = 1')
+    assert.equal(blocks[1].lang, 'js')
+    assert.equal((blocks[2] as MarkdownBlock).ordered, false)
+    assert.equal((blocks[3] as MarkdownBlock).ordered, true)
+    assert.equal(blocks[4].blocks?.[0]?.type, 'paragraph')
+  })
+
+  test('javascript link is parsed and always rejected by safeHref', async () => {
+    const c = await core
+    const blocks = c.markdownToBlocks('[x](javascript:alert(1))')
+    const link = blocks[0].children?.find((t) => t.t === 'link') as InlineToken | undefined
+    assert.ok(link, 'link token should be parsed')
+    // 无论解析到的是否带尾部括号，只要以危险 scheme 开头就必须被拦截。
+    assert.ok(String(link.url).toLowerCase().startsWith('javascript:'))
+    assert.equal(c.safeHref(link.url), null)
   })
 })

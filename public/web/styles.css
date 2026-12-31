@@ -611,15 +611,27 @@ button { -webkit-tap-highlight-color: transparent; }
   animation: fadeUp 180ms var(--ease) both;
 }
 .tool-row {
-  display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
+  display: block;
   animation: fadeIn 160ms var(--ease) both;
 }
 .tool-row + .tool-row { border-top: 1px solid var(--border); }
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tool-head:hover { background: var(--surface-2); }
+.tool-head:focus-visible { box-shadow: var(--focus-ring); }
 .tool-icon {
+  flex: none;
   width: 28px;
   height: 28px;
   display: grid;
@@ -631,8 +643,9 @@ button { -webkit-tap-highlight-color: transparent; }
 }
 .tool-row.is-done .tool-icon { background: var(--accent-soft); color: var(--accent-text); }
 .tool-row.is-cancelled .tool-icon { background: var(--surface-2); color: var(--text-3); }
-.tool-main { min-width: 0; }
 .tool-title {
+  flex: 1;
+  min-width: 0;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.45;
@@ -641,36 +654,25 @@ button { -webkit-tap-highlight-color: transparent; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.tool-args {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
+.tool-chev {
+  flex: none;
+  display: inline-flex;
   color: var(--text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  transition: transform 200ms var(--ease);
 }
-.tool-result {
-  display: none;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--border);
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-2);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.tool-row.is-done .tool-result { display: block; animation: fadeIn 180ms var(--ease) both; }
+.tool-row.is-open .tool-chev { transform: rotate(180deg); }
 .tool-status {
+  flex: none;
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   justify-content: flex-end;
   min-width: 44px;
   font-size: 12px;
   color: var(--text-3);
   white-space: nowrap;
 }
+.tool-status-text { color: var(--accent-text); }
 .tool-spinner {
   display: block;
   width: 14px;
@@ -681,13 +683,44 @@ button { -webkit-tap-highlight-color: transparent; }
   animation: spin .8s linear infinite;
 }
 .tool-check { display: inline-flex; color: var(--accent-text); animation: fadeIn 160ms var(--ease) both; }
-.tool-pending {
-  display: block;
-  width: 6px;
-  height: 6px;
-  margin-right: 19px;
-  border-radius: 1px;
-  background: var(--border-strong);
+
+/* 可折叠正文：入参（灰底）与输出（强调）两个分区 */
+.tool-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms var(--ease);
+}
+.tool-row.is-open .tool-body { grid-template-rows: 1fr; }
+.tool-body { overflow: hidden; }
+.tool-body-inner { overflow: hidden; min-height: 0; }
+.tool-body-pad { padding: 0 12px 12px; display: grid; gap: 10px; }
+.tool-sec {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+.tool-args-sec { background: var(--surface-2); }
+.tool-result-sec { background: var(--accent-soft); border-color: color-mix(in oklab, var(--accent) 30%, var(--border)); }
+.tool-sec-label {
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+}
+.tool-result-sec .tool-sec-label { color: var(--accent-text); border-bottom-color: color-mix(in oklab, var(--accent) 25%, var(--border)); }
+.tool-args,
+.tool-result {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .msg-assistant.is-generating .tool-row.is-running .tool-args,
 .msg-assistant.is-generating .tool-row.is-pending .tool-args { color: var(--text-3); }
@@ -699,8 +732,55 @@ button { -webkit-tap-highlight-color: transparent; }
   color: var(--text);
   overflow-wrap: anywhere;
 }
-.answer p { margin: 0 0 10px; white-space: pre-wrap; }
-.answer p:last-child { margin-bottom: 0; }
+.answer .md-block { margin: 0 0 10px; }
+.answer .md-block:last-child { margin-bottom: 0; }
+.answer p.md-block { white-space: pre-wrap; }
+.answer .md-h { font-weight: 600; color: var(--text); margin-top: 14px; }
+.answer .md-h-1, .answer .md-h-2 { font-size: 1.18em; }
+.answer .md-h-3 { font-size: 1.06em; }
+.answer .md-h-4, .answer .md-h-5, .answer .md-h-6 { font-size: 1em; }
+.answer .md-code {
+  display: block;
+  padding: 10px 12px;
+  margin: 8px 0 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.answer code {
+  font-family: var(--font-mono);
+  font-size: .92em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  padding: 0 .35em;
+}
+.answer .md-list { margin: 4px 0 12px; padding-left: 1.4em; }
+.answer .md-list li { margin: 2px 0; }
+.answer .md-quote {
+  margin: 6px 0 12px;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2);
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+}
+.answer .md-quote .md-block { margin: 4px 0; }
+.answer .md-hr {
+  border: 0;
+  height: 1px;
+  margin: 14px 0;
+  background: var(--border);
+}
+.answer .md-block a { color: var(--accent-text); text-decoration: underline; }
+.answer .md-block a:focus-visible { box-shadow: var(--focus-ring); }
 
 /* ---------- 摘要 ---------- */
 .summary {
@@ -1289,27 +1369,70 @@ html[data-summary="off"] .summary { display: none !important; }
 
 /* ==========================================================================
    系统行（心跳 / 摘要 / 免打扰 / 拒绝 / 错误）
+   弱化、居中、小字、半透明，可折叠展开看全文，与用户/助手气泡明显区分。
    ========================================================================== */
-.system-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--r-md);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+.sys-line {
+  display: block;
+  margin: 6px auto;
+  max-width: 80%;
+  text-align: center;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--text-2);
-  overflow-wrap: anywhere;
-}
-.system-row .system-label {
-  flex: none;
-  font-weight: 600;
   color: var(--text-3);
+  opacity: .72;
+}
+.sys-line .sys-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+.sys-line .sys-head:hover { background: var(--surface-2); color: var(--text-2); }
+.sys-line .sys-head:focus-visible { box-shadow: var(--focus-ring); }
+.sys-line .sys-prefix { flex: none; white-space: nowrap; }
+.sys-line .sys-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.system-row .system-text { min-width: 0; }
+.sys-line .sys-chev {
+  flex: none;
+  display: inline-flex;
+  color: var(--text-3);
+  transition: transform 200ms var(--ease);
+}
+.sys-line.is-open .sys-chev { transform: rotate(180deg); }
+
+.sys-line .sys-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms var(--ease);
+}
+.sys-line.is-open .sys-body { grid-template-rows: 1fr; }
+.sys-line .sys-body { overflow: hidden; }
+.sys-line .sys-body-inner { overflow: hidden; min-height: 0; }
+.sys-line .sys-text {
+  margin: 2px 0 6px;
+  padding: 8px 12px;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
 
 .declined {
   padding: 8px 12px;
