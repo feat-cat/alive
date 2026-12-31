@@ -67,7 +67,9 @@ export async function onRequest(context: any): Promise<Response> {
     return new Response(body, {
       status: 200,
       headers: {
-        'Content-Type': mime,
+        // Text blobs get an explicit UTF-8 charset so the browser decodes them
+        // correctly (the SSE/JSON endpoints already set charset on their side).
+        'Content-Type': mime.startsWith('text/') ? `${mime}; charset=utf-8` : mime,
         'Content-Disposition': disposition,
         'Content-Length': String(read.size),
         'cache-control': 'no-store',
