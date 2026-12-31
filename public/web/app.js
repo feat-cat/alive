@@ -102,9 +102,13 @@
    */
   function parseSSEChunk(text) {
     if (!text) return [];
-    const { events: blocks } = splitSSEEvents(text);
+    // A block passed in may be ONE complete event without a trailing blank line
+    // (splitSSEEvents leaves it in `remainder`), or several blank-separated
+    // events. Parse both the isolated events and the trailing remainder.
+    const { events: blocks, remainder } = splitSSEEvents(text);
+    const all = remainder ? [...blocks, remainder] : blocks;
     const events = [];
-    for (const block of blocks) {
+    for (const block of all) {
       const lines = block.split(/\r?\n/);
       let data = '';
       for (const line of lines) {
