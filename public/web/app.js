@@ -371,6 +371,7 @@
     generateConversationId,
     fileToDataURL,
     buildRequestBody,
+    deliveredFileFromKey,
     safeHref,
     parseInline,
     markdownToBlocks,
@@ -1282,6 +1283,97 @@
     }
   }
 
+  /**
+   * 从 send_file_to_user 的 key 推断下载卡片的元数据（纯函数，可测）：
+   * - name 取 basename，并去掉时间戳前缀（`uploads/123-foo.png` → `foo.png`）
+   * - mime 从扩展名推断（png/jpg/jpeg/gif/webp → 对应 image/*，其它 → application/octet-stream）
+   */
+  function deliveredFileFromKey(key) {
+    const raw = String(key == null ? '' : key);
+    let name = raw.replace(/\\/g, '/').split('/').pop() || raw;
+    name = name.replace(/^\d+-/, '');
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+    const MIME_BY_EXT = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      webp: 'image/webp',
+    };
+    return {
+      key: raw,
+      name,
+      mime: MIME_BY_EXT[ext] || 'application/octet-stream',
+    };
+  }
+
+  /**
+   * 历史记录里重建 send_file_to_user 的下载卡片（不依赖 assistant 对象 a）。
+   * 追加到 tool 记录所属的 group 里：图片异步取 blob URL 渲染，文件给下载按钮。
+   * 全部用 createElement + textContent，绝不 innerHTML 拼 key/name（防 XSS）。
+   */
+  function appendHistoryDeliveredFile(group, key) {
+    const file = deliveredFileFromKey(key);
+    file.url = `/file?key=${encodeURIComponent(file.key)}`;
+    const isImage = file.mime.startsWith('image/');
+
+    const files = document.createElement('div');
+    files.className = 'file-group';
+    files.setAttribute('role', 'list');
+    files.setAttribute('aria-label', '文件');
+
+    const card = document.createElement('div');
+    card.className = 'file-card ' + (isImage ? 'is-image' : 'is-file');
+    card.setAttribute('role', 'listitem');
+
+    const title = document.createElement('div');
+    title.className = 'file-title';
+    title.textContent = file.name || '文件';
+
+    const meta = document.createElement('div');
+    meta.className = 'file-meta';
+    meta.textContent = isImage ? '图片' : '文件';
+
+    if (isImage) {
+      const imgWrap = document.createElement('div');
+      imgWrap.className = 'file-image';
+      const img = document.createElement('img');
+      img.alt = file.name || '图片';
+      img.loading = 'lazy';
+      img.draggable = false;
+      img.classList.add('is-loading');
+      loadFileIntoImage(file, img);
+      imgWrap.appendChild(img);
+      card.appendChild(imgWrap);
+    } else {
+      const ic = document.createElement('span');
+      ic.className = 'file-icon';
+      ic.appendChild(iconEl('file', 16));
+      card.appendChild(ic);
+    }
+
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    row.append(title, meta);
+
+    const dl = document.createElement('a');
+    dl.className = 'file-download';
+    dl.textContent = '下载';
+    dl.href = '#';
+    dl.setAttribute('aria-label', `下载 ${file.name || '文件'}`);
+    dl.addEventListener('click', (e) => {
+      e.preventDefault();
+      downloadAuthFile(file);
+    });
+    row.appendChild(dl);
+
+    card.appendChild(row);
+    files.appendChild(card);
+    group.appendChild(files);
+    return card;
+  }
+
   // ----- 动作行 -----
   async function onCopyClick(btn, a) {
     const text = a.plainParagraphs.join('\n\n');
@@ -1984,6 +2076,34 @@
     g.setAttribute('role', 'list');
     g.appendChild(row.row);
     el.messages.appendChild(g);
+
+    // send_file_to_user：按工具调用重建 AI 发给用户的文件下载卡片（历史刷新后可见）。
+    if (name === 'send_file_to_user') {
+      const key = deliveredKeyOf(m, args);
+      if (key) appendHistoryDeliveredFile(g, key);
+    }
+  }
+
+  /**
+   * 从 send_file_to_user 记录里取出文件 key：
+   * 优先 metadata.toolArgs.key；再尝试解析 JSON 化的 args；旧记录再从 content 文本解析。
+   */
+  function deliveredKeyOf(m, jsonArgs) {
+    const md = m.metadata && typeof m.metadata === 'object' ? m.metadata : {};
+    if (md.toolArgs && typeof md.toolArgs === 'object' && typeof md.toolArgs.key === 'string' && md.toolArgs.key) {
+      return md.toolArgs.key;
+    }
+    if (jsonArgs) {
+      try {
+        const parsed = JSON.parse(jsonArgs);
+        if (parsed && typeof parsed.key === 'string' && parsed.key) return parsed.key;
+      } catch { /* fallthrough */ }
+    }
+    if (typeof m.content === 'string') {
+      const hit = /参数=\{\s*"key"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/.exec(m.content);
+      if (hit && hit[1]) return hit[1];
+    }
+    return '';
   }
 
   /** 弱化的系统行（心跳 / 摘要 / 免打扰）：居中、小字、半透明，可折叠展开看全文。 */

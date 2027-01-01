@@ -51,6 +51,7 @@ interface AliveCore {
   splitSSEEvents: (text: string) => { events: string[]; remainder: string }
   generateConversationId: () => string
   classifyMime: (name: string, type: string) => 'image' | 'file'
+  deliveredFileFromKey: (key: unknown) => { key: string; name: string; mime: string }
   buildRequestBody: (
     text: string,
     attachments: Array<Record<string, unknown>>,
@@ -142,6 +143,31 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
     assert.equal(c.classifyMime('clip.png', ''), 'image')
     assert.equal(c.classifyMime('report.md', 'text/markdown'), 'file')
     assert.equal(c.classifyMime('data.txt', 'application/octet-stream'), 'file')
+  })
+
+  test('deliveredFileFromKey infers name and mime for images', async () => {
+    const c = await core
+    assert.equal(typeof c.deliveredFileFromKey, 'function')
+    // 图片：去掉 basename 的时间戳前缀，mime 按扩展名推断。
+    assert.deepEqual(c.deliveredFileFromKey('uploads/123-foo.png'), { key: 'uploads/123-foo.png', name: 'foo.png', mime: 'image/png' })
+    assert.equal(c.deliveredFileFromKey('uploads/99-photo.jpg').mime, 'image/jpeg')
+    assert.equal(c.deliveredFileFromKey('uploads/7-photo.jpeg').mime, 'image/jpeg')
+    assert.equal(c.deliveredFileFromKey('uploads/1-photo.gif').mime, 'image/gif')
+    assert.equal(c.deliveredFileFromKey('uploads/2-photo.webp').mime, 'image/webp')
+  })
+
+  test('deliveredFileFromKey falls back to octet-stream and keeps special-char keys', async () => {
+    const c = await core
+    // 其它扩展名 → application/octet-stream。
+    assert.deepEqual(c.deliveredFileFromKey('uploads/5-report.pdf'), { key: 'uploads/5-report.pdf', name: 'report.pdf', mime: 'application/octet-stream' })
+    // 无时间戳前缀时原样保留 basename。
+    assert.equal(c.deliveredFileFromKey('uploads/foo.png').name, 'foo.png')
+    // 特殊字符 key：仅推断，不做编码；name/mime 仍稳定。
+    assert.equal(c.deliveredFileFromKey('a b/c?.txt').name, 'c?.txt')
+    assert.equal(c.deliveredFileFromKey('a b/c?.txt').mime, 'application/octet-stream')
+    // 空 / 非字符串 key 不抛错。
+    assert.deepEqual(c.deliveredFileFromKey(''), { key: '', name: '', mime: 'application/octet-stream' })
+    assert.equal(c.deliveredFileFromKey(null).key, '')
   })
 
   test('parseSSEChunk handles CRLF (\r\n\r\n) event separators', async () => {
