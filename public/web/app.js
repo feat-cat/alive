@@ -976,6 +976,7 @@
       thinking: null,
       tools: null,
       toolRows: [],
+      pendingToolRows: [], // 本回合已收到 tool_call、等待 tool_result 配对的工具行（队首配对）。
       answer: null,
       paragraphs: [],
       plainParagraphs: [],
@@ -1018,6 +1019,11 @@
     head.addEventListener('click', () => {
       setThinkingOpen(a.thinking, !wrap.classList.contains('is-open'));
     });
+
+    // 稳定顺序：思考 → 工具 → 正文。思考块始终插在工具/正文之前。
+    if (a.tools) a.body.insertBefore(wrap, a.tools);
+    else if (a.answer) a.body.insertBefore(wrap, a.answer);
+    else a.body.appendChild(wrap);
 
     a.thinking = { wrap, head, label, text, done: false };
     return a.thinking;
@@ -1150,7 +1156,9 @@
       a.tools.className = 'tool-group';
       a.tools.setAttribute('role', 'list');
       a.tools.setAttribute('aria-label', '工具调用');
-      a.body.appendChild(a.tools);
+      // 稳定顺序：思考 → 工具 → 正文。工具组始终在正文之前、思考之后。
+      if (a.answer) a.body.insertBefore(a.tools, a.answer);
+      else a.body.appendChild(a.tools);
     }
     return a.tools;
   }
@@ -1160,6 +1168,7 @@
     if (!a.answer) {
       a.answer = document.createElement('div');
       a.answer.className = 'answer';
+      // 正文固定最后（在思考/工具组之后），保持 思考 → 工具 → 正文。
       a.body.appendChild(a.answer);
     }
     return a.answer;
@@ -1416,9 +1425,12 @@
     if (a.finalized) return;
     a.finalized = true;
 
+    const stopped = outcome === 'stopped';
+
     if (a.thinking && !a.thinking.done) {
       a.thinking.done = true;
-      a.thinking.label.textContent = '思考已停止';
+      // 真取消（用户中止）标“思考已停止”；正常结束只收起，不误标“已停止”。
+      a.thinking.label.textContent = stopped ? '思考已停止' : '已结束';
     }
 
     for (const t of a.toolRows) {
@@ -1615,7 +1627,7 @@
             const t = ensureThinking(a);
             if (!t.done) {
               t.text.textContent += ev.content || '';
-              withAutoScroll(() => { if (!t.wrap.parentNode) a.body.appendChild(t.wrap); });
+              // ensureThinking 已按“思考 → 工具 → 正文”顺序挂载，无需再手动 append。
               setThinkingOpen(t, true);
             }
             break;
@@ -1632,18 +1644,38 @@
           case 'tool_result': {
             // 用户关闭“显示工具调用”时不渲染工具卡片。
             if (!s.tools) break;
-            const sSpec = {
-              title: ev.type === 'tool_call' ? `调用工具 ${ev.name || '…'}` : `${ev.name || '工具'} 结果`,
-              args: typeof ev.arguments === 'string' ? ev.arguments : JSON.stringify(ev.arguments ?? ''),
-              result: ev.content || '',
-              icon: 'search',
-            };
-            const row = createToolRow(sSpec);
-            a.toolRows.push(row);
             const g = ensureToolGroup(a);
-            withAutoScroll(() => g.appendChild(row.row));
-            if (ev.type === 'tool_result') row.setDone();
-            else row.setRunning();
+            if (ev.type === 'tool_call') {
+              // 新工具开始：创建一行并挂到本回合“pending 队列”队尾，等待配对。
+              const sSpec = {
+                title: `调用工具 ${ev.name || '…'}`,
+                args: typeof ev.arguments === 'string' ? ev.arguments : JSON.stringify(ev.arguments ?? ''),
+                result: '',
+                icon: 'search',
+              };
+              const row = createToolRow(sSpec);
+              row.setRunning();
+              a.toolRows.push(row);
+              a.pendingToolRows.push(row);
+              withAutoScroll(() => g.appendChild(row.row));
+            } else {
+              // tool_result：后端按序紧跟同工具的 tool_call，从队首取行配对。
+              let row = a.pendingToolRows.shift();
+              if (!row) {
+                // 防御：队列空（异常/事件乱序），新建一行兜底。
+                const fallback = createToolRow({
+                  title: `${ev.name || '工具'} 结果`,
+                  args: '',
+                  result: '',
+                  icon: 'search',
+                });
+                row = fallback;
+                a.toolRows.push(fallback);
+                withAutoScroll(() => g.appendChild(fallback.row));
+              }
+              row.spec.result = ev.content || '';
+              row.setDone();
+            }
             break;
           }
           case 'file': {
