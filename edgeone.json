@@ -6,8 +6,9 @@
   "agents": {
     "framework": "openai-sdk",
     "timeout": 1800,
+    "idleTimeout": 300,
     "sandbox": {
-      "timeout": 3600
+      "timeout": 300
     }
   }
 }
