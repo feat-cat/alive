@@ -238,6 +238,27 @@ describe('blob_read media support (asMedia)', () => {
     assert.match(media[0]?.image_url.url ?? '', /^data:image\/png;base64,/)
   })
 
+  test('asMedia returns a base64 image_url for an SVG key (image/svg+xml)', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/diagram.svg': '<svg/>' })
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'diagram.svg', asMedia: true })
+    assert.equal(result.isError, undefined)
+    assert.equal(result.content, '')
+    const media = result.media
+    assert.ok(media && media.length === 1, 'asMedia on SVG must return one media part')
+    assert.equal(media[0]?.type, 'image_url')
+    assert.match(media[0]?.image_url.url ?? '', /^data:image\/svg\+xml;base64,/)
+  })
+
+  test('asMedia clamps an oversized SVG to a 4MB hint, never shipping base64', async () => {
+    const blob = makeMockBlobStore({ 'projects/eo-self/huge.svg': 'x'.repeat(8 * 1024 * 1024) })
+    injectBlobStoreForTesting(blob)
+    const result = await blobReadTool(makeContext({}), SELF_ID, { key: 'huge.svg', asMedia: true })
+    assert.equal(result.isError, true)
+    assert.match(result.content, /4MB/)
+    assert.equal(result.media, undefined)
+  })
+
   test('asMedia falls back to text for a non-image key', async () => {
     const blob = makeMockBlobStore({ 'projects/eo-self/notes.md': 'hello' })
     injectBlobStoreForTesting(blob)

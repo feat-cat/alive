@@ -174,8 +174,10 @@
    */
   function classifyMime(name, type) {
     const n = name || '';
-    const t = type || '';
-    const isImage = (t && t.startsWith('image/')) || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(n);
+    const t = (type || '').toLowerCase();
+    const raster = /^image\/(png|jpe?g|gif|webp|bmp|avif)\b/.test(t);
+    const isSvg = /\.svg$/i.test(n) || /^image\/svg(\+xml)?\b/.test(t);
+    const isImage = (raster || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(n)) && !isSvg;
     return isImage ? 'image' : 'file';
   }
 
@@ -368,6 +370,8 @@
     sseDataLines,
     splitSSEEvents,
     classifyMime,
+    isSvgAttachment,
+    svgToPngDataUrl,
     generateConversationId,
     fileToDataURL,
     buildRequestBody,
@@ -1505,22 +1509,84 @@
   }
 
   /**
+   * 判断附件是否为 SVG：类型是 `image/svg+xml`（大小写不敏感、可带 `;charset` 等），
+   * 或 文件名以 `.svg` 结尾（忽略大小写）。
+   * 注意：buildRequestBody 里 kind 已是 'file'（SVG 被 classifyMime 归为 file），
+   * 这里在 file 内再细分出 SVG，实现"既看图、又能读源码"。
+   */
+  function isSvgAttachment(att) {
+    const attName = (att && att.name) || '';
+    const blobName = (att && att.blob && att.blob.name) || '';
+    const type = (att && att.type) || '';
+    return /^image\/svg(\+xml)?\b/i.test(type) || /\.svg$/i.test(attName) || /\.svg$/i.test(blobName);
+  }
+
+  /**
+   * 浏览器端把 SVG 栅格化成 PNG 的 data URL（async）。
+   * 纯浏览器环境：用 window.Image + canvas 绘制，把渲染后的图交给视觉模型。
+   * 失败（无 Image/canvas、SVG 渲染失败、尺寸异常）→ 返回空串，静默降级，不抛错。
+   * 测试环境（node）没有 window/document，靠特性检测安全跳过。
+   */
+  async function svgToPngDataUrl(att, read) {
+    try {
+      if (typeof Image === 'undefined' || typeof document === 'undefined') return '';
+      const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
+      if (!dataUrl) return '';
+      const img = new Image();
+      img.src = dataUrl;
+      if (typeof img.decode === 'function') {
+        try { await img.decode(); } catch { return ''; }
+      } else {
+        await new Promise((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('svg load failed'));
+        });
+      }
+      let w = img.naturalWidth || img.width || 0;
+      let h = img.naturalHeight || img.height || 0;
+      if (!w || !h || !Number.isFinite(w) || !Number.isFinite(h)) { w = 512; h = 512; }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(img, 0, 0, w, h);
+      const png = canvas.toDataURL('image/png');
+      return png && png.startsWith('data:image/png') ? png : '';
+    } catch { return ''; }
+  }
+
+  /**
    * 把待发送附件转成 alive 需要的 body（纯逻辑，可测）：
    * 图片 → images[]（base64 data URL），其它 → files[]。
-   * `toDataUrl` 由浏览器注入（FileReader 读 File/Blob），测试时可用假读取器替换。
+   * SVG 附件特殊处理：原始 SVG 进 files[]，同时栅格化成 PNG 进 images[]（既看图、又能读源码）。
+   * `toDataUrl` 由浏览器注入（FileReader 读 File/Blob），测试时可用假读取器替换；
+   * `svgToPng` 是可选的 SVG 栅格化器，浏览器默认用 svgToPngDataUrl，测试时可注入假的。
    * 附件在 addFiles 时保留了原始 File/Blob 引用，因此只需一次 FileReader.readAsDataURL。
    */
-  async function buildRequestBody(text, attachments, toDataUrl) {
+  async function buildRequestBody(text, attachments, toDataUrl, svgToPng) {
     const read = toDataUrl || attachmentToDataUrl;
+    const rasterize = svgToPng || svgToPngDataUrl;
     const images = [];
     const files = [];
     for (const att of attachments || []) {
       if (att.kind === 'image') {
         const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
-        if (dataUrl) images.push(dataUrl);
+        if (dataUrl) {
+          images.push(dataUrl);
+          // Raster images (PNG/JPG/...): give the model the image AND also store
+          // a copy to blob (files[]) so it persists for later reads / history.
+          files.push({ name: att.name, type: att.type || 'image/png', data: dataUrl });
+        }
       } else if (att.kind === 'file') {
         const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
-        if (dataUrl) files.push({ name: att.name, type: att.type || '', data: dataUrl });
+        if (!dataUrl) continue;
+        const isSvg = isSvgAttachment(att);
+        files.push({ name: att.name, type: att.type || (isSvg ? 'image/svg+xml' : ''), data: dataUrl });
+        if (isSvg) {
+          const png = await rasterize(att, read);
+          if (png) images.push(png);
+        }
       } else if (att.dataUrl) {
         if (att.kind === 'image') images.push(att.dataUrl);
         else files.push({ name: att.name, type: att.type || '', data: att.dataUrl });
@@ -2006,8 +2072,16 @@
     // 同一气泡，按 思考→工具→正文 顺序渲染（与实时流式一致），避免工具跑到正文之后、
     // 多轮产生多个正文气泡。
     const turnAssistants = new Map();
-    let lastAssistant = null; // 兜底：无 turn 时归到最近一个 assistant 气泡
     let lastTurn = null;
+    // 尚未遇到所属 assistant 气泡的工具记录（典型：heartbeat 轮 —— 心跳行 → 工具 → 最终回复，
+    // 工具记录没有 turn）。这些工具绝不能落到上一轮的 assistant 气泡里（那会把工具显示到
+    // 上一轮），先缓存，等下一个 assistant 气泡创建后再归入它。
+    const pendingTools = [];
+    const attachPendingTools = (a) => {
+      if (!a || pendingTools.length === 0) return;
+      for (const toolMsg of pendingTools) appendToolHistoryRow(toolMsg, a);
+      pendingTools.length = 0;
+    };
     for (const m of messages) {
       const role = m.role;
       const kind = m.kind || role;
@@ -2029,11 +2103,12 @@
       if (kind === 'tool') {
         // 用户关闭“显示工具调用”时不渲染历史中的工具卡片。
         if (!s.tools) continue;
-        // 优先归入本 turn 的 assistant 气泡；没有则回退到最近一个未完结的 assistant 气泡。
+        // 归入本 turn 的 assistant 气泡；没有就缓存，等下一个 assistant 气泡出现再归入
+        // （不能回退到上一轮气泡——那会把本轮的工具体显示到上一轮）。
         let a = null;
         if (turn !== null) a = turnAssistants.get(turn);
-        if (!a) a = lastAssistant;
-        appendToolHistoryRow(m, a);
+        if (a) appendToolHistoryRow(m, a);
+        else pendingTools.push(m);
         continue;
       }
 
@@ -2044,7 +2119,6 @@
         }
         addHistoryUser(content);
         lastTurn = m.turn;
-        lastAssistant = null;
         continue;
       }
 
@@ -2073,10 +2147,14 @@
       }
       if (a) {
         if (turn !== null) turnAssistants.set(turn, a);
-        lastAssistant = a;
+        attachPendingTools(a);
       }
       lastTurn = m.turn;
     }
+
+    // 兜底：仍未归入任何 assistant 气泡的工具（例如只有工具没有回复的回合），单独成组显示。
+    for (const toolMsg of pendingTools) appendToolHistoryRow(toolMsg, null);
+    pendingTools.length = 0;
 
     if (el.messages.childElementCount === 0) el.chatEmpty.hidden = false;
     scrollToBottom();

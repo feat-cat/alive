@@ -56,7 +56,10 @@ interface AliveCore {
     text: string,
     attachments: Array<Record<string, unknown>>,
     toDataUrl?: (att: Record<string, unknown>) => Promise<string>,
+    svgToPng?: (att: Record<string, unknown>, read?: (att: Record<string, unknown>) => Promise<string>) => Promise<string>,
   ) => Promise<{ message: string; images?: string[]; files?: Array<{ name: string; type: string; data: string }> }>
+  isSvgAttachment: (att: Record<string, unknown>) => boolean
+  svgToPngDataUrl: (att: Record<string, unknown>, read?: (att: Record<string, unknown>) => Promise<string>) => Promise<string>
   safeHref: (url: string) => string | null
   parseInline: (src: string) => InlineToken[]
   markdownToBlocks: (md: string) => MarkdownBlock[]
@@ -141,6 +144,9 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
     const c = await core
     assert.equal(c.classifyMime('photo.png', 'image/png'), 'image')
     assert.equal(c.classifyMime('clip.png', ''), 'image')
+    assert.equal(c.classifyMime('pic.jpg', 'image/jpeg;base64'), 'image')
+    assert.equal(c.classifyMime('vector.svg', 'image/svg+xml'), 'file')
+    assert.equal(c.classifyMime('vector.svg', ''), 'file')
     assert.equal(c.classifyMime('report.md', 'text/markdown'), 'file')
     assert.equal(c.classifyMime('data.txt', 'application/octet-stream'), 'file')
   })
@@ -239,12 +245,12 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
     assert.equal(events[2].data, '{"type":"file","name":"b.png"}')
   })
 
-  test('buildRequestBody maps images → images[] and files → files[], using the injected reader', async () => {
+  test('buildRequestBody maps images → images[] + files[] and files → files[], using the injected reader', async () => {
     const c = await core
     const atts = [
       { kind: 'image', url: 'blob:x', name: 'a.png', type: 'image/png' },
       { kind: 'file', url: 'blob:y', name: 'note.md', type: 'text/markdown' },
-      { kind: 'image', dataUrl: 'data:image/png;base64,AAAA' },
+      { kind: 'image', dataUrl: 'data:image/png;base64,AAAA', name: 'b.png', type: 'image/png' },
       { kind: 'file', dataUrl: 'data:text/plain;base64,AAAA', name: 'no-url', type: '' },
       { kind: 'file', url: null, name: 'skip-me', type: '' },
     ]
@@ -259,9 +265,81 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
       'data:image/png;base64,AAAA',
     ])
     assert.deepEqual(body.files, [
+      // Raster images are also stored to blob so they persist for later reads.
+      { name: 'a.png', type: 'image/png', data: 'data:image/png;base64,IMG' },
       { name: 'note.md', type: 'text/markdown', data: 'data:text/markdown;base64,MD' },
+      { name: 'b.png', type: 'image/png', data: 'data:image/png;base64,AAAA' },
       { name: 'no-url', type: '', data: 'data:text/plain;base64,AAAA' },
     ])
+  })
+
+  test('buildRequestBody rasterizes SVG → files[] + images[], while plain files stay files[]-only', async () => {
+    const c = await core
+    const atts = [
+      // SVG：type 判定，走 files[]，栅格化被降级为空 → 不进 images[]（node 无 Image/canvas）。
+      { kind: 'file', url: 'blob:svg1', name: 'vector.svg', type: 'image/svg+xml' },
+      // SVG：仅靠文件名 `.svg` 判定。
+      { kind: 'file', url: 'blob:svg2', name: 'diagram.svg', type: '' },
+      // 普通文件不受影响。
+      { kind: 'file', url: 'blob:md', name: 'note.md', type: 'text/markdown' },
+    ]
+    const body = await c.buildRequestBody('svg', atts, async (att) => {
+      if (att.url === 'blob:svg1') return 'data:image/svg+xml;base64,SVGA'
+      if (att.url === 'blob:svg2') return 'data:image/svg+xml;base64,SVGB'
+      if (att.url === 'blob:md') return 'data:text/markdown;base64,MD'
+      return ''
+    })
+    assert.deepEqual(body.files, [
+      { name: 'vector.svg', type: 'image/svg+xml', data: 'data:image/svg+xml;base64,SVGA' },
+      { name: 'diagram.svg', type: 'image/svg+xml', data: 'data:image/svg+xml;base64,SVGB' },
+      { name: 'note.md', type: 'text/markdown', data: 'data:text/markdown;base64,MD' },
+    ])
+    // node 无浏览器 API → svgToPngDataUrl 静默降级为空串，images[] 不出现。
+    assert.equal(body.images, undefined)
+  })
+
+  test('buildRequestBody pushes SVG raster (images[]) when an injected svgToPng yields a PNG', async () => {
+    const c = await core
+    const atts = [
+      { kind: 'file', url: 'blob:svg', name: 'logo.svg', type: 'image/svg+xml' },
+      { kind: 'file', url: 'blob:md', name: 'note.md', type: 'text/markdown' },
+    ]
+    const svgToPng = async () => 'data:image/png;base64,PNGDATA'
+    const body = await c.buildRequestBody(
+      'svg',
+      atts,
+      async (att) => {
+        if (att.url === 'blob:svg') return 'data:image/svg+xml;base64,SVGA'
+        if (att.url === 'blob:md') return 'data:text/markdown;base64,MD'
+        return ''
+      },
+      svgToPng,
+    )
+    assert.deepEqual(body.files, [
+      { name: 'logo.svg', type: 'image/svg+xml', data: 'data:image/svg+xml;base64,SVGA' },
+      { name: 'note.md', type: 'text/markdown', data: 'data:text/markdown;base64,MD' },
+    ])
+    assert.deepEqual(body.images, ['data:image/png;base64,PNGDATA'])
+  })
+
+  test('svgToPngDataUrl degrades safely in node (no Image/canvas) instead of throwing', async () => {
+    const c = await core
+    const att = { kind: 'file', name: 'x.svg', type: 'image/svg+xml', url: 'blob:s' }
+    const png = await c.svgToPngDataUrl(att, async () => 'data:image/svg+xml;base64,SVGA')
+    assert.equal(png, '')
+  })
+
+  test('isSvgAttachment detects SVG by mime or extension (case-insensitive, charset-tolerant)', async () => {
+    const c = await core
+    assert.equal(c.isSvgAttachment({ type: 'image/svg+xml' }), true)
+    assert.equal(c.isSvgAttachment({ type: 'image/svg+xml;charset=utf-8' }), true)
+    assert.equal(c.isSvgAttachment({ type: 'IMAGE/SVG+XML' }), true)
+    assert.equal(c.isSvgAttachment({ name: 'logo.svg' }), true)
+    assert.equal(c.isSvgAttachment({ name: 'LOGO.SVG' }), true)
+    assert.equal(c.isSvgAttachment({ blob: { name: 'path/to/icon.svg' } }), true)
+    assert.equal(c.isSvgAttachment({ name: 'logo.png', type: 'image/png' }), false)
+    assert.equal(c.isSvgAttachment({ name: 'doc.pdf', type: 'application/pdf' }), false)
+    assert.equal(c.isSvgAttachment({}), false)
   })
 })
 

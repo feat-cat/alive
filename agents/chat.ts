@@ -626,9 +626,11 @@ async function* chatStreamGenerator(
         yield* streamChatTurn(context, conversationId, attempt === 1 ? messages : degradeVisionMessages(messages), tools, budget.signal)
         return
       } catch (error) {
-        // Only retry when this turn actually carried images AND the gateway says
-        // the model cannot see. Anything else propagates to an error_message frame.
-        if (attempt >= MAX_VISION_ATTEMPTS || !hasImages || !isVisionUnsupportedError(error)) throw error
+        // Only retry when the gateway says the model cannot see. We do NOT gate
+        // on `hasImages` (the request-start snapshot): a mid-turn queued image can
+        // enter after that snapshot, and `degradeVisionMessages` is idempotent —
+        // `MAX_VISION_ATTEMPTS` still caps the retries at 2.
+        if (attempt >= MAX_VISION_ATTEMPTS || !isVisionUnsupportedError(error)) throw error
       }
     }
   } catch (error) {
