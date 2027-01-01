@@ -2002,12 +2002,18 @@
     el.chatEmpty.hidden = true;
     el.messages.replaceChildren();
 
+    // 同一 turn 的 assistant 气泡映射（turn → 容器 a），用于把该轮工具行合并进
+    // 同一气泡，按 思考→工具→正文 顺序渲染（与实时流式一致），避免工具跑到正文之后、
+    // 多轮产生多个正文气泡。
+    const turnAssistants = new Map();
+    let lastAssistant = null; // 兜底：无 turn 时归到最近一个 assistant 气泡
     let lastTurn = null;
     for (const m of messages) {
       const role = m.role;
       const kind = m.kind || role;
       const content = typeof m.content === 'string' ? m.content : (m.content ? JSON.stringify(m.content) : '');
       const reasoning = typeof m.reasoningContent === 'string' ? m.reasoningContent : '';
+      const turn = (m.turn === undefined || m.turn === null) ? null : m.turn;
 
       // 心跳 / 摘要：按各自开关可折叠显示
       if (kind === 'heartbeat') {
@@ -2023,7 +2029,11 @@
       if (kind === 'tool') {
         // 用户关闭“显示工具调用”时不渲染历史中的工具卡片。
         if (!s.tools) continue;
-        appendToolHistoryRow(m);
+        // 优先归入本 turn 的 assistant 气泡；没有则回退到最近一个未完结的 assistant 气泡。
+        let a = null;
+        if (turn !== null) a = turnAssistants.get(turn);
+        if (!a) a = lastAssistant;
+        appendToolHistoryRow(m, a);
         continue;
       }
 
@@ -2034,6 +2044,7 @@
         }
         addHistoryUser(content);
         lastTurn = m.turn;
+        lastAssistant = null;
         continue;
       }
 
@@ -2041,14 +2052,14 @@
       const sourceLabel = CORE.sourceLabelOf(m);
       // "显示心跳"关闭时，不显示心跳来源的回复（内容仍正常渲染，仅开关控制）。
       if (sourceLabel === '心跳' && !s.heartbeat) continue;
+      let a = null;
       if (reasoning && s.thinking) {
-        const a = createAssistant();
+        a = createAssistant();
         const t = ensureThinking(a);
         t.text.textContent = reasoning;
         t.label.textContent = '已思考';
         t.done = true;
         setThinkingOpen(t, false);
-        withAutoScroll(() => { a.body.appendChild(t.wrap); });
         if (content) {
           const answer = ensureAnswer(a);
           a.plainParagraphs = String(content).split('\n');
@@ -2058,7 +2069,11 @@
         a.finalized = true;
         withAutoScroll(() => el.messages.appendChild(a.root));
       } else if (content) {
-        appendHistoryAssistant(content);
+        a = appendHistoryAssistant(content);
+      }
+      if (a) {
+        if (turn !== null) turnAssistants.set(turn, a);
+        lastAssistant = a;
       }
       lastTurn = m.turn;
     }
@@ -2086,9 +2101,16 @@
     a.finalized = true;
     buildActions(a, 'done');
     el.messages.appendChild(a.root);
+    return a;
   }
 
-  function appendToolHistoryRow(m) {
+  /**
+   * 历史工具行：取入参（metadata.toolArgs）与真实输出（\n结果： 之后的内容），
+   * 避免入参在“入参”区与“输出”区重复显示。
+   * 若 a 存在，则把工具行合并进该 assistant 气泡的工具组（保证 思考→工具→正文 顺序）；
+   * 否则独立成组兜底。
+   */
+  function appendToolHistoryRow(m, a) {
     const name = (m.metadata && m.metadata.toolName) || 'tool';
     // Structured args (new records) or parsed from the text line (older rows).
     let args = '';
@@ -2100,20 +2122,44 @@
       const hit = /参数=(\{.*?\})(?:\n|$)/.exec(m.content);
       if (hit) args = hit[1];
     }
-    const spec = { title: `工具调用 · ${name}`, args, result: typeof m.content === 'string' ? m.content : '', icon: 'search' };
+    const spec = {
+      title: `工具调用 · ${name}`,
+      args,
+      // 只取 \n结果： 之后的真实输出；无标记则回退到整段 content。
+      result: toolResultFromContent(m),
+      icon: 'search',
+    };
     const row = createToolRow(spec);
     row.setDone();
-    const g = document.createElement('div');
-    g.className = 'tool-group';
-    g.setAttribute('role', 'list');
-    g.appendChild(row.row);
-    el.messages.appendChild(g);
+    let g;
+    if (a) {
+      // 归入该轮 assistant 气泡的工具组（ensureToolGroup 保证插在正文之前、思考之后）。
+      g = ensureToolGroup(a);
+      withAutoScroll(() => { g.appendChild(row.row); });
+    } else {
+      g = document.createElement('div');
+      g.className = 'tool-group';
+      g.setAttribute('role', 'list');
+      g.appendChild(row.row);
+      el.messages.appendChild(g);
+    }
 
     // send_file_to_user：按工具调用重建 AI 发给用户的文件下载卡片（历史刷新后可见）。
     if (name === 'send_file_to_user') {
       const key = deliveredKeyOf(m, args);
       if (key) appendHistoryDeliveredFile(g, key);
     }
+  }
+
+  /** 从历史工具记录的整段 content 里提取真实输出：取 \n结果： 之后的部分。 */
+  function toolResultFromContent(m) {
+    const content = typeof m.content === 'string' ? m.content : '';
+    const mark = '结果：';
+    const idx = content.indexOf(mark);
+    if (idx !== -1) {
+      return content.slice(idx + mark.length).replace(/^\s+/, '');
+    }
+    return content;
   }
 
   /**
