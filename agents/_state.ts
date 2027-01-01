@@ -14,7 +14,7 @@ import { SELF_ID, type MakersContext } from './_shared.ts'
 export const SELF_STATE_KEY = 'agent_state_self'
 
 export interface AgentState {
-  /** Last heartbeat timestamp (ms epoch); 0 = never. */
+  /** Last activity timestamp (heartbeat completion or user chat), ms epoch; 0 = never. */
   lastActivityAt: number
   /** First-seen timestamp (ms epoch), preserved on every update. */
   created: number

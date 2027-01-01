@@ -96,6 +96,7 @@ import { buildTools, buildToolsAsync, formatDeclinedContent } from './_tools.ts'
 import { decodeDataUrl, writeBlobBytes } from './_blob-tools.ts'
 import { isSourceBlocked, resolveRequestSource, sourceFromBody, type DndSource } from './_dnd.ts'
 import { runHeartbeat } from './heartbeat.ts'
+import { updateState } from './_state.ts'
 
 // Generous budget for interactive chat: the user is present and can stop the
 // turn, so a long working session (e.g. sandbox exploration) is allowed.
@@ -1002,6 +1003,27 @@ type IncomingUserDisposition =
  * - otherwise the message is persisted normally and a new turn starts.
  */
 async function handleIncomingUserMessage(
+  context: MakersContext,
+  conversationId: string,
+  message: string,
+  images: string[],
+  files: UploadedFile[],
+  mergeWindowMs: number = MESSAGE_MERGE_WINDOW_MS,
+): Promise<IncomingUserDisposition> {
+  const disposition = await resolveIncomingUserMessage(context, conversationId, message, images, files, mergeWindowMs)
+  // A real user message just arrived: record it as activity so the heartbeat
+  // prompt's "time since last activity" reflects the conversation, not just
+  // the last heartbeat completion. Best-effort: a missing/failing store must
+  // never break the chat path.
+  try {
+    await updateState(context, conversationId, { lastActivityAt: Date.now() })
+  } catch {
+    /* best-effort */
+  }
+  return disposition
+}
+
+async function resolveIncomingUserMessage(
   context: MakersContext,
   conversationId: string,
   message: string,

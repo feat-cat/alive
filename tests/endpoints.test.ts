@@ -16,6 +16,7 @@ import { CHAT_TIMEOUT_MESSAGE, errorResponse, SELF_ID, type Env } from '../agent
 import { setLlmRetryForTesting } from '../agents/_llm.ts'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
 import { dateKey } from '../agents/_memory.ts'
+import { SELF_STATE_KEY, getState, type AgentState } from '../agents/_state.ts'
 import { gatewayEnv, makeContext, makeMockBlobStore, makeMockStore } from './_helpers.ts'
 
 /** Instant retries: retries still happen but never sleep. */
@@ -92,6 +93,44 @@ describe('POST /chat', () => {
     assert.equal(result.conversationId, SELF_ID)
     assert.equal(store.messageLog.at(-2)?.role, 'user')
     assert.equal(store.messageLog.at(-1)?.role, 'assistant')
+  })
+
+  test('user chat updates lastActivityAt in the agent state (feeds heartbeat "time since last activity")', async () => {
+    const store = makeMockStore({
+      [SELF_ID]: { [SELF_STATE_KEY]: { lastActivityAt: 12345, created: 1 } },
+    })
+    mockGateway(llmTextResponse('在的。'))
+    const before = Date.now()
+
+    await runChat(makeContext({ store, env: gatewayEnv() as Env }), { message: '在吗' })
+
+    const state = await getState(makeContext({ store }), SELF_ID)
+    assert.ok(state.lastActivityAt >= before, `expected lastActivityAt >= ${before}, got ${state.lastActivityAt}`)
+    assert.equal(state.created, 1) // created is preserved by updateState
+    const persisted = store.stateMap.get(SELF_ID)?.get(SELF_STATE_KEY) as AgentState
+    assert.ok(persisted.lastActivityAt >= before)
+  })
+
+  test('user chat still succeeds when the state store throws (best-effort update)', async () => {
+    const store = makeMockStore()
+    // A store whose state.get/set throw: the chat path must not fail.
+    const brokenState = {
+      get: async () => {
+        throw new Error('kv down')
+      },
+      set: async () => {
+        throw new Error('kv down')
+      },
+      delete: async () => {
+        throw new Error('kv down')
+      },
+    }
+    store.state = brokenState as unknown as typeof store.state
+    mockGateway(llmTextResponse('还在。'))
+
+    const result = await runChat(makeContext({ store, env: gatewayEnv() as Env }), { message: '你好' })
+
+    assert.equal(result.reply, '还在。')
   })
 
   test('messages passed to the LLM are a standard array with independent history entries', async () => {
