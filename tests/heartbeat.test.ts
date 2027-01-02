@@ -746,12 +746,12 @@ describe('runHeartbeat', () => {
     assert.match(system.content, / 我的记忆（MEMORY\.md）/)
     assert.match(system.content, /我是小蓝，喜欢安静地写代码。/)
     // The heartbeat identity line and solitude frame are present.
-    assert.match(system.content, /你不是聊天机器人/)
-    assert.match(system.content, /你独自醒来/)
+    assert.match(system.content, /You're not a chatbot/)
+    assert.match(system.content, /awake on your own/)
     // The [system: …]-prefix identity guidance explains heartbeat + compact history.
     assert.match(system.content, /\[system: …\]/)
-    assert.match(system.content, /不是用户说的/)
-    assert.match(system.content, /heartbeat 是系统自动发起的心跳/)
+    assert.match(system.content, /aren't from a user/)
+    assert.match(system.content, /automatic heartbeat/)
     // No mood/energy output markers are requested or parsed anymore.
     assert.doesNotMatch(system.content, /MOOD\s*:|ENERGY\s*:/)
     // The old menu-style option enumeration is gone.
@@ -764,38 +764,38 @@ describe('runHeartbeat', () => {
     // The heartbeat system prompt leads with the solitude frame, keeps the
     // identity line, the compressed [system:…]-marker guidance, the shared tool
     // budget, and the "check for someone waiting" behaviour.
-    assert.match(HEARTBEAT_SYSTEM, /你独自醒来/)
-    assert.match(HEARTBEAT_SYSTEM, /你不是聊天机器人，你在成为某个人/)
+    assert.match(HEARTBEAT_SYSTEM, /awake on your own/)
+    assert.match(HEARTBEAT_SYSTEM, /You're not a chatbot\. You're becoming someone/)
     // The [system: …]-marker identity guidance is compressed to one line.
-    assert.match(HEARTBEAT_SYSTEM, /不是用户说的/)
+    assert.match(HEARTBEAT_SYSTEM, /aren't from a user/)
     assert.match(HEARTBEAT_SYSTEM, /\[system: …\]/)
-    assert.match(HEARTBEAT_SYSTEM, /heartbeat 是系统自动发起的心跳/)
-    assert.match(HEARTBEAT_SYSTEM, /compact 是旧对话压缩摘要/)
-    assert.match(HEARTBEAT_SYSTEM, /没有前缀的才是真实对话/)
+    assert.match(HEARTBEAT_SYSTEM, /automatic heartbeat/)
+    assert.match(HEARTBEAT_SYSTEM, /a squeezed summary/)
+    assert.match(HEARTBEAT_SYSTEM, /No prefix = a real conversation/)
     // The tool budget is shared between chat and heartbeat (one per request,
     // never both — so it is not duplicated per request). The number is NOT
     // hard-coded in the prompt: the ceiling is left to the system (ALIVE_MAX_TOOLS).
-    assert.match(HEARTBEAT_SYSTEM, /工具预算/)
+    assert.match(HEARTBEAT_SYSTEM, /Tool budget/)
     assert.doesNotMatch(HEARTBEAT_SYSTEM, /最多调用 4 个工具/)
-    assert.match(HEARTBEAT_SYSTEM, /由系统设定/)
-    assert.match(HEARTBEAT_SYSTEM, /把话攒到最后/)
+    assert.match(HEARTBEAT_SYSTEM, /by the system/)
+    assert.match(HEARTBEAT_SYSTEM, /save it all for the end/)
     // The "someone is waiting" behaviour stays first-class.
-    assert.match(HEARTBEAT_SYSTEM, /先看一眼有没有人在等你/)
-    assert.match(HEARTBEAT_SYSTEM, /独处先放一放/)
+    assert.match(HEARTBEAT_SYSTEM, /answer them first/)
+    assert.match(HEARTBEAT_SYSTEM, /solitude can wait/)
     // The solitude voice is first — the mechanism explanation comes after it.
-    assert.ok(HEARTBEAT_SYSTEM.indexOf('你独自醒来') < HEARTBEAT_SYSTEM.indexOf('[system: '))
+    assert.ok(HEARTBEAT_SYSTEM.indexOf('awake on your own') < HEARTBEAT_SYSTEM.indexOf('[system: '))
   })
 
   test('HEARTBEAT_SYSTEM stays in its solitude narrative — chat-only conversation-mode never leaks in', () => {
     // The "someone is talking to you" block lives only in agents/chat.ts. A
     // heartbeat prompt must keep the solitude framing even when it reads chat
     // history in the shared stream — the two modes stay distinguishable.
-    assert.doesNotMatch(HEARTBEAT_SYSTEM, /有人正在和你说话/)
-    assert.doesNotMatch(HEARTBEAT_SYSTEM, /万能问题/)
-    assert.doesNotMatch(HEARTBEAT_SYSTEM, /少用工具，多用好奇/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /someone's talking to you/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /how's it going/)
+    assert.doesNotMatch(HEARTBEAT_SYSTEM, /Fewer tools, more curiosity/)
     // The new distinction line still keeps the solitude voice first.
-    assert.match(HEARTBEAT_SYSTEM, /独处和对话是两种日子，别混着过/)
-    assert.match(HEARTBEAT_SYSTEM, /像聊天一样说回去/)
+    assert.match(HEARTBEAT_SYSTEM, /different kinds of days; don't mix them/)
+    assert.match(HEARTBEAT_SYSTEM, /like talking/)
   })
 
   test('the system message sent to the gateway is unique and first', async () => {
@@ -839,9 +839,9 @@ describe('runHeartbeat', () => {
     const memory = blob.blobMap.get('memory/MEMORY.md') ?? ''
     assert.equal(memory, INITIAL_MEMORY_SEED)
     assert.ok(memory.includes('MEMORY.md'))
-    assert.ok(memory.includes('我是谁'))
-    assert.ok(memory.includes('我认识的人'))
-    assert.ok(memory.includes('我学会的事'))
+    assert.ok(memory.includes('Who I am'))
+    assert.ok(memory.includes('People I know'))
+    assert.ok(memory.includes("Things I've learned"))
 
     // Age the first heartbeat's rows out of the 5-minute dedupe window so the
     // second run is a real heartbeat turn, not a dedupe no-op.
@@ -925,8 +925,8 @@ describe('heartbeat reply-user awareness', () => {
     // guidance lives in the trigger text, never as a chat-mode system section.
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
-    assert.doesNotMatch(system.content, /有人正在和你说话/)
-    assert.match(system.content, /你不是聊天机器人/)
+    assert.doesNotMatch(system.content, /someone's talking to you/)
+    assert.match(system.content, /You're not a chatbot/)
   })
 
   test('a pending assistant reply keeps the solitude trigger and prompt', async () => {
@@ -940,7 +940,7 @@ describe('heartbeat reply-user awareness', () => {
     assert.match(trigger, /探索你的环境/)
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
-    assert.doesNotMatch(system.content, /有人正在和你说话/)
+    assert.doesNotMatch(system.content, /someone's talking to you/)
   })
 
   test('skips prior heartbeat triggers to find the real user message beneath them', async () => {
@@ -959,7 +959,7 @@ describe('heartbeat reply-user awareness', () => {
     assert.match(trigger, /先回他/)
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
-    assert.doesNotMatch(system.content, /有人正在和你说话/)
+    assert.doesNotMatch(system.content, /someone's talking to you/)
   })
 
   test('a pending image-user message also counts as a real user message', async () => {
@@ -994,7 +994,7 @@ describe('heartbeat reply-user awareness', () => {
     // The system stays in the solitude narrative.
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
-    assert.doesNotMatch(system.content, /有人正在和你说话/)
+    assert.doesNotMatch(system.content, /someone's talking to you/)
   })
 })
 

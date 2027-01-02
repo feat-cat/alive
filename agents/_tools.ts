@@ -145,7 +145,7 @@ const BLOB_TOOLS: Array<{
 }> = [
   {
     name: 'blob_read',
-    description: 'Read a persisted text file by key. Agent-global keys start with "memory/"; other keys are scoped to this conversation. 传 asMedia:true 时，图片类 key（png/jpg/gif/webp 扩展名）返回 OpenAI 多模态 image_url 数据（≤4MB）；非图片 key 忽略该参数仍返回文本。',
+    description: 'Read a persisted text file by key. 键以 "memory/" 开头是全局（跨会话），其余是会话隔离。asMedia:true 时，图片类 key（png/jpg/gif/webp 扩展名）返回可直看的 image_url 内容（≤4MB）；非图片 key 忽略 asMedia 仍返回文本。示例：{ "key": "memory/daily/2026-09-18.md" }。',
     parameters: {
       key: stringSchema('Blob key to read'),
       asMedia: { type: 'boolean', description: 'Optional; true returns image blobs as multimodal image_url content (default false = plain text)' },
@@ -154,7 +154,7 @@ const BLOB_TOOLS: Array<{
   },
   {
     name: 'blob_write',
-    description: 'Create or replace a persisted text file by key. The write is immediately visible to the next read.',
+    description: 'Create or replace a persisted text file by key. key 格式：全局键以 "memory/" 开头（如 "memory/notes/todo.md"），其余为会话隔离键（如 "notes/a.md"）。示例：{ "key": "memory/daily/2026-09-18.md", "content": "今天……" }。写入后下一次读取立即可见。',
     parameters: {
       key: stringSchema('Blob key to write'),
       content: stringSchema('Full text content'),
@@ -215,7 +215,7 @@ const DIARY_TOOLS: Array<{
 }> = [
   {
     name: 'diary_append',
-    description: "Append a diary entry to today's diary file (memory/daily/YYYY-MM-DD.md). Auto-appends with timestamp; never overwrites previous entries. Use this to write your diary/journal.",
+    description: 'Append a diary entry to today\'s diary file (memory/daily/YYYY-MM-DD.md). Auto-appends with timestamp; never overwrites. Use for writing your journal. 示例：{ "content": "今天学会了……" }；day 可选（YYYY-MM-DD，默认今天）。',
     parameters: {
       content: stringSchema('Diary entry text to append'),
       day: optionalString('Date in YYYY-MM-DD format (optional; defaults to today)'),
@@ -511,7 +511,7 @@ const WORKSPACE_TOOLS: Array<{
   },
   {
     name: 'workspace_run_command',
-    description: 'Run a shell command in the workspace. Use for dependency installs, builds, tests and diagnostics.',
+    description: 'Run a shell command in the workspace. Use for dependency installs, builds, tests and diagnostics. 示例：{ "command": "npm test", "timeout": 60 }。',
     parameters: {
       command: stringSchema('Shell command'),
       timeout: { type: 'number', description: 'Timeout in seconds (1-300, default 60)' },
@@ -586,7 +586,7 @@ const BROWSER_TOOLS: Array<{
 
 const SEARCH_TOOL: { name: string; description: string; parameters: Record<string, unknown>; run: (tc: ToolContext, args: Record<string, unknown>) => Promise<{ content: string; isError?: boolean }> } = {
   name: 'web_search',
-  description: 'Search the web via AnySearch (anonymous, no API key needed). Returns titled result snippets. 时间过滤：time_range（day/week/month/year）与 start_date/end_date 互斥，只能二选一；不传则不限定时间。',
+  description: 'Search the web via AnySearch (anonymous, no API key needed). Returns titled result snippets. 示例：{ "query": "DeepSeek V4 发布", "max_results": 5 }。时间过滤：time_range（day/week/month/year）与 start_date/end_date 互斥，只能二选一；不传则不限定时间。',
   parameters: {
     query: stringSchema('Search query'),
     max_results: { type: 'number', description: 'Max results 1-20 (default 5)' },
@@ -601,7 +601,7 @@ const SEARCH_TOOL: { name: string; description: string; parameters: Record<strin
 
 const FETCH_TOOL: ToolEntry = {
   name: 'web_fetch',
-  description: '抓取网页正文内容（直接 fetch 页面 + 本地剥标签，无需 API key），输入 url 列表，返回每页标题+正文片段。适合需要网页正文/特定页面的场景；web_search 适合找链接列表。',
+  description: '抓取网页正文内容（直接 fetch 页面 + 本地剥标签，无需 API key），输入 url 列表，返回每页标题+正文片段。示例：{ "urls": ["https://example.com/a", "https://example.com/b"] }。适合需要网页正文/特定页面的场景；web_search 适合找链接列表。',
   parameters: {
     urls: { type: 'array', description: '1-5 个要抓取的 URL（字符串数组，必填）', items: { type: 'string' } },
     max_chars: { type: 'number', description: '每页正文最多返回字符数（100-8000，默认 3000）' },
@@ -630,9 +630,9 @@ const DOWNLOAD_TOOL: ToolEntry = {
 const SEND_FILE_TO_USER_TOOL: ToolEntry = {
   name: 'send_file_to_user',
   description:
-    '把某个 blob 文件（blob key）发给用户：在 /chat 响应末尾附上一个下载地址，前端可据此下载/直接显示（图片可内联查看）。只登记发送意图，真正下发由本轮响应完成。key 必填；description 是可选的给用户的一句话说明。不能发送 memory/ 与 _internal/ 下的隐私内容。',
+    '把某个 blob 文件（blob key）发给用户：在 /chat 响应末尾附上一个下载地址，前端可据此下载/直接显示（图片可内联查看）。key 是文件在 Blob 里的键（如 "uploads/1234-photo.png"），通常来自消息/工具返回里告知的 key，别自己猜。只登记发送意图，真正下发由本轮响应完成；description 是可选的一句话说明。不能发送 memory/ 与 _internal/ 下的隐私内容。示例：{ "key": "uploads/1234-photo.png", "description": "这是截图" }。',
   parameters: {
-    key: stringSchema('要发给用户的 blob key'),
+    key: stringSchema('要发给用户的 blob key（Blob 里的键，如 uploads/…，通常来自消息告知的 key）'),
     description: optionalString('可选，给用户的一句话说明'),
   },
   run: (tc, args) => sendFileToUserTool(tc.context, tc.conversationId, args),

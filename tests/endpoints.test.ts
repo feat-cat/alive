@@ -171,9 +171,9 @@ describe('POST /chat', () => {
     assert.equal(messages[0]?.role, 'system')
     const system = messages[0]?.content ?? ''
     assert.match(system, /\[system: …\]/)
-    assert.match(system, /heartbeat 是系统自动发起的心跳/)
-    assert.match(system, /compact 是旧对话压缩摘要/)
-    assert.match(system, /不是用户说的/)
+    assert.match(system, /automatic heartbeat/)
+    assert.match(system, /a squeezed summary/)
+    assert.match(system, /aren't from a user/)
     // The store gained the new user message + the assistant reply.
     assert.equal(store.messageLog.at(-1)?.role, 'assistant')
   })
@@ -239,23 +239,23 @@ describe('POST /chat', () => {
     const system = messages[0]?.content ?? ''
     // A chat turn is explicitly framed as "someone is talking to you" — the
     // exact antidote to the heartbeat solitude narrative.
-    assert.match(system, /有人正在和你说话/)
+    assert.match(system, /someone's talking to you/)
     // The conversation-mode section frames the moment, explains the
     // [system: …]-marker history, and sets the shared tool budget.
-    assert.match(system, /有人主动来找你了/)
-    assert.match(system, /正在等你的回应/)
+    assert.match(system, /someone reached out/)
+    assert.match(system, /waiting on you/)
     assert.match(system, /\[system: …\]/)
-    assert.match(system, /没有前缀的才是真实对话/)
+    assert.match(system, /No prefix = a real conversation/)
     // The tool budget is set generically (the number is left to the system /
     // ALIVE_MAX_TOOLS, not hard-coded as "4").
-    assert.match(system, /工具预算/)
+    assert.match(system, /Tool budget/)
     assert.doesNotMatch(system, /最多调用 4 个工具/)
-    assert.match(system, /由系统设定/)
-    assert.match(system, /把话攒到最后/)
+    assert.match(system, /by the system/)
+    assert.match(system, /save it all for the end/)
     // Ordering: wall-clock persona first, then the conversation-mode section,
     // then the [system: …]-marker history guidance.
-    assert.ok(system.indexOf('现在是') < system.indexOf('有人正在和你说话'))
-    assert.ok(system.indexOf('有人正在和你说话') < system.indexOf('[system: '))
+    assert.ok(system.indexOf('现在是') < system.indexOf("someone's talking to you"))
+    assert.ok(system.indexOf("someone's talking to you") < system.indexOf('[system: '))
   })
 
   test('chat registers the full tool set (blob + workspace + diary + chatlog + web_search)', async () => {

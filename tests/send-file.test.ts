@@ -81,7 +81,7 @@ describe('send_file_to_user tool', () => {
     assert.ok(def, 'send_file_to_user is registered')
     // Flat property map (not a full JSON Schema), like every handwritten tool.
     const params = def?.parameters as Record<string, unknown>
-    assert.deepEqual(params.key, { type: 'string', description: '要发给用户的 blob key' })
+    assert.deepEqual(params.key, { type: 'string', description: '要发给用户的 blob key（Blob 里的键，如 uploads/…，通常来自消息告知的 key）' })
     assert.deepEqual(params.description, { type: 'string', description: '可选，给用户的一句话说明' })
   })
 

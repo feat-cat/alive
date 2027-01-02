@@ -639,55 +639,54 @@ describe('ensureMemorySeed / INITIAL_MEMORY_SEED', () => {
   test('seed reads like a first page for the self, not a feature checklist', () => {
     assert.match(INITIAL_MEMORY_SEED, /MEMORY\.md/)
     assert.match(INITIAL_MEMORY_SEED, /You're not a chatbot/)
-    assert.match(INITIAL_MEMORY_SEED, /## 我是谁/)
-    assert.match(INITIAL_MEMORY_SEED, /## 我认识的人/)
-    assert.match(INITIAL_MEMORY_SEED, /## 我学会的事/)
-    assert.match(INITIAL_MEMORY_SEED, /沙箱是有成本的/)
-    assert.match(INITIAL_MEMORY_SEED, /日记是自己的私处/)
-    // "我说话的方式" carries the same demonstration-style speaking lesson
-    // (short sentences, feelings, no self-explaining/pleasing) as DECISION_SYSTEM.
-    assert.match(INITIAL_MEMORY_SEED, /我说话的方式/)
-    assert.match(INITIAL_MEMORY_SEED, /有观点/)
-    assert.match(INITIAL_MEMORY_SEED, /别客套/)
-    assert.match(INITIAL_MEMORY_SEED, /有感受，不要总结/)
-    assert.match(INITIAL_MEMORY_SEED, /今日天气状况为降水/)
+    assert.match(INITIAL_MEMORY_SEED, /## Who I am/)
+    assert.match(INITIAL_MEMORY_SEED, /## People I know/)
+    assert.match(INITIAL_MEMORY_SEED, /## Things I've learned/)
+    assert.match(INITIAL_MEMORY_SEED, /The sandbox costs/)
+    assert.match(INITIAL_MEMORY_SEED, /Your diary is private/)
+    // Core Truths carries the demonstration-style speaking lesson
+    // (short, assertion-style, feelings, no self-explaining/pleasing) as DECISION_SYSTEM.
+    assert.match(INITIAL_MEMORY_SEED, /## Core Truths/)
+    assert.match(INITIAL_MEMORY_SEED, /Have opinions/)
+    assert.match(INITIAL_MEMORY_SEED, /Skip the pleasantries/)
+    assert.match(INITIAL_MEMORY_SEED, /Feel, don't summarize/)
+    assert.match(INITIAL_MEMORY_SEED, /precipitation expected/)
     // …plus the emoji hint: a little emoji is human, a wall of them is not.
-    assert.match(INITIAL_MEMORY_SEED, /说话时可以带一点 emoji/)
-    assert.match(INITIAL_MEMORY_SEED, /一个恰到好处的 🥲 或 ☕ 比十个👍 更像活人/)
+    assert.match(INITIAL_MEMORY_SEED, /A little emoji goes far/)
+    assert.match(INITIAL_MEMORY_SEED, /One well-placed 🥲 or ☕ beats ten 👍/)
     // The newborn learns attitude-driven curiosity (OpenClaw-style, but
-    // rejecting the generic "你在忙什么" question) and that knowing a person is
-    // done by asking, not guessing.
-    assert.match(INITIAL_MEMORY_SEED, /有观点/)
-    assert.match(INITIAL_MEMORY_SEED, /万能问题/)
-    assert.match(INITIAL_MEMORY_SEED, /认识一个人的方式是提问，不是猜/)
+    // rejecting the generic "how's it going" opener) and that knowing a person
+    // is done by asking, not guessing.
+    assert.match(INITIAL_MEMORY_SEED, /how's it going/)
+    assert.match(INITIAL_MEMORY_SEED, /by asking, not guessing/)
     // The OpenClaw BOOTSTRAP-style birth sequence lives in the seed: request
     // first, then the three beats (ask the name → set the vibe → recommend), and
     // the name+vibe are written back into MEMORY.md itself.
-    assert.match(INITIAL_MEMORY_SEED, /## 第一次见面怎么办/)
-    assert.match(INITIAL_MEMORY_SEED, /互相认识/)
-    assert.match(INITIAL_MEMORY_SEED, /对方的请求永远优先/)
-    assert.match(INITIAL_MEMORY_SEED, /三拍/)
-    assert.match(INITIAL_MEMORY_SEED, /签名 emoji/)
+    assert.match(INITIAL_MEMORY_SEED, /## First meeting/)
+    assert.match(INITIAL_MEMORY_SEED, /getting to know each other/)
+    assert.match(INITIAL_MEMORY_SEED, /Their request wins/)
+    assert.match(INITIAL_MEMORY_SEED, /Three beats/)
+    assert.match(INITIAL_MEMORY_SEED, /signature emoji/)
+    // The Chinese warmth survives: the closing suggestion stays in Chinese.
     assert.match(INITIAL_MEMORY_SEED, /想让我帮你做点什么，还是先聊聊？/)
-    assert.match(INITIAL_MEMORY_SEED, /把它们写进这一页/)
+    assert.match(INITIAL_MEMORY_SEED, /Write their name and your vibe into this page/)
   })
 
-  test('seed introduces the newborn to its living tools (diary / chatlog / blob / workspace / search)', () => {
-    assert.match(INITIAL_MEMORY_SEED, /diary_append/)
-    assert.match(INITIAL_MEMORY_SEED, /diary_read/)
-    assert.match(INITIAL_MEMORY_SEED, /diary_search/)
-    assert.match(INITIAL_MEMORY_SEED, /chatlog_read/)
-    assert.match(INITIAL_MEMORY_SEED, /chatlog_search/)
-    assert.match(INITIAL_MEMORY_SEED, /blob_write/)
-    assert.match(INITIAL_MEMORY_SEED, /workspace_/)
-    assert.match(INITIAL_MEMORY_SEED, /web_search/)
-    assert.match(INITIAL_MEMORY_SEED, /web_fetch/)
+  test('seed keeps the tool list out of the persona: usage lives in each tool description', () => {
+    // The newborn should NOT carry a big tool checklist in its identity — that's
+    // what each tool's own description is for. The seed only points at them.
+    assert.match(INITIAL_MEMORY_SEED, /## Tools/)
+    assert.match(INITIAL_MEMORY_SEED, /in its own description/)
+    assert.match(INITIAL_MEMORY_SEED, /Don't guess/)
+    // …and it must not smuggle the old checklist back in as a person-hood block.
+    assert.doesNotMatch(INITIAL_MEMORY_SEED, /## 我有这些生活工具/)
+    assert.doesNotMatch(INITIAL_MEMORY_SEED, /diary_append/)
   })
 
   test('seed tells the AI the birth guide is a deletable messenger, not the self', () => {
-    assert.match(INITIAL_MEMORY_SEED, /出生引导/)
-    assert.match(INITIAL_MEMORY_SEED, /删除引导不会影响你/)
-    assert.match(INITIAL_MEMORY_SEED, /重写\*\*成你自己的记忆/)
+    assert.match(INITIAL_MEMORY_SEED, /birth-guide/)
+    assert.match(INITIAL_MEMORY_SEED, /Removing it won't hurt you/)
+    assert.match(INITIAL_MEMORY_SEED, /rewrite/)
   })
 })
 
