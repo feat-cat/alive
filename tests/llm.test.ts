@@ -1963,6 +1963,15 @@ describe('vision degradation helpers', () => {
     assert.equal(isVisionUnsupportedError(new Error('AI gateway HTTP 400: this model does not support vision input')), true)
     assert.equal(isVisionUnsupportedError(new Error('AI gateway HTTP 400: multimodal input is not supported')), true)
     assert.equal(isVisionUnsupportedError(new Error('AI gateway HTTP 400: data:image content rejected')), true)
+    // The gateway's own image-decode failure (it received an image_url part it
+    // cannot decode). The message does NOT echo the `data:image` URL — only the
+    // bare "image decode" wording — so it must be matched by its own branch.
+    assert.equal(
+      isVisionUnsupportedError(
+        new Error('AI gateway HTTP 400: {"error":{"message":"image decode error: image: unknown format","type":"invalid_request_error","code":"3"}}'),
+      ),
+      true,
+    )
     // Non-image errors must NOT trigger the degradation retry.
     assert.equal(isVisionUnsupportedError(new Error('AI gateway HTTP 400: messages[1]: missing field name')), false)
     // P2-6: the old broad `not support`/`image` pattern also matched unrelated

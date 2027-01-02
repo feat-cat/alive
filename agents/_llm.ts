@@ -157,8 +157,18 @@ export const VISION_UNSUPPORTED_NOTE = prompt('VISION_UNSUPPORTED_NOTE')
  * tokens with word boundaries. The broad old pattern (`image|not support`)
  * also matched unrelated gateway errors such as "temperature not supported"
  * and triggered a pointless vision-degraded retry.
+ *
+ * In addition to the explicit vision tokens (`image_url` / `data:image` /
+ * `vision` / `multimodal`), the gateway ALSO 400s with an `image decode error`
+ * when it receives an `image_url` part it cannot decode (e.g. a format its
+ * vision pipeline rejects). The gateway's decode error does NOT echo the
+ * `data:image` URL — it only says `image decode error: image: unknown format`
+ * — so the bare vision-token list would miss it and the strip-images retry
+ * would never fire. The `image decode` branch below catches exactly that
+ * decode-failure wording without re-opening the broad `image` match (which
+ * wrongly hit unrelated "temperature not supported"-style 400s).
  */
-const VISION_UNSUPPORTED_RE = /\b(image_url|data:image|vision|multimodal|multi[- ]?modal)\b/i
+const VISION_UNSUPPORTED_RE = /\b(image_url|data:image|vision|multimodal|multi[- ]?modal|image decode)\b/i
 
 /** The gateway error message must literally carry the 400 HTTP status. */
 const VISION_UNSUPPORTED_STATUS_RE = /\bAI gateway HTTP 400\b/
