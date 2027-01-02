@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-[![使用 EdgeOne Makers 部署](https://cdnstatic.tencentcs.com/edgeone/pages/deploy.svg)](https://edgeone.ai/pages/new?repository-url=https%3A%2F%2Fgithub.com%2Ffeat-cat%2Falive&install-command=npm%20install&build-command=npm%20run%20build%3Amakers&output-directory=dist)
+[![使用 EdgeOne Makers 部署](https://cdnstatic.tencentcs.com/edgeone/pages/deploy.svg)](https://edgeone.ai/pages/new?repository-url=https%3A%2F%2Fgithub.com%2Ffeat-cat%2Falive&install-command=npm%20install&build-command=npm%20run%20build%3Amakers&output-directory=public)
 
 > alive —— 一个活在 EdgeOne Makers 上的自主 agent。每次心跳它自由决定要做什么：思考、写日记、推进小项目，或单纯休息。性格在 `MEMORY.md` 里慢慢长成。
 
