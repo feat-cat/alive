@@ -39,9 +39,19 @@
   });
   const BOOL_KEYS = ['stream', 'thinking', 'tools', 'summary', 'heartbeat'];
   const HEX_RE = /^#[0-9a-f]{6}$/i;
+  // Kept in parity with the server: agents/chat.ts MAX_IMAGES_PER_REQUEST = 4
+  // and MAX_FILES_PER_REQUEST = 4. One attachment contributes AT MOST one
+  // image entry and one file entry (raster image → images[] + files[]; SVG →
+  // files[] + rasterized PNG in images[]; plain file → files[] only), so 4
+  // attachments never exceed either server cap.
   const MAX_ATTACHMENTS = 4;
-  const MAX_FILE_SIZE = 10 * 1024 * 1024;
+  // Server per-file / per-image cap is 4MB (MAX_FILE_BYTES / MAX_IMAGE_BYTES);
+  // pre-check on the client so the user gets a clear notice instead of a 400.
+  const MAX_FILE_SIZE = 4 * 1024 * 1024;
   const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // alive 服务端对单张图片的上限
+  // Rasterization budget (svgToPngDataUrl): long edge and total pixels.
+  const RASTER_MAX_EDGE = 1568;
+  const RASTER_MAX_AREA = 4_000_000;
   const ABORTED = 'ABORTED';
   // SSE 结束哨兵
   const SSE_DONE = '[DONE]';
@@ -179,6 +189,32 @@
     const isSvg = /\.svg$/i.test(n) || /^image\/svg(\+xml)?\b/.test(t);
     const isImage = (raster || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(n)) && !isSvg;
     return isImage ? 'image' : 'file';
+  }
+
+  /** Approximate decoded byte length of a base64 data URL (padding-aware). */
+  function dataUrlByteLength(dataUrl) {
+    if (typeof dataUrl !== 'string') return 0;
+    const comma = dataUrl.indexOf(',');
+    if (comma < 0) return 0;
+    const b64 = dataUrl.slice(comma + 1);
+    const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+    return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+  }
+
+  /**
+   * 把栅格化尺寸压进视觉预算：长边 ≤ maxEdge、总像素 ≤ maxArea，保持宽高比，
+   * 绝不放大。尺寸非法时回落 512×512。纯函数，可在 node 里单测。
+   */
+  function fitRasterSize(w, h, maxEdge, maxArea) {
+    const edge = maxEdge || RASTER_MAX_EDGE;
+    const area = maxArea || RASTER_MAX_AREA;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return { w: 512, h: 512 };
+    let scale = Math.min(1, edge / Math.max(w, h));
+    if (w * h * scale * scale > area) scale = Math.sqrt(area / (w * h));
+    return {
+      w: Math.max(1, Math.round(w * scale)),
+      h: Math.max(1, Math.round(h * scale)),
+    };
   }
 
   /**
@@ -375,6 +411,9 @@
     generateConversationId,
     fileToDataURL,
     buildRequestBody,
+    dataUrlByteLength,
+    fitRasterSize,
+    planHistoryOps,
     deliveredFileFromKey,
     safeHref,
     parseInline,
@@ -382,6 +421,7 @@
     sourceLabelOf,
     MAX_FILE_SIZE,
     MAX_IMAGE_BYTES,
+    MAX_ATTACHMENTS,
   };
 
   // -------------------------------------------------------------------------
@@ -771,11 +811,12 @@
         notice = `最多添加 ${MAX_ATTACHMENTS} 个附件`;
         break;
       }
-      if (file.size > MAX_FILE_SIZE) {
-        notice = `「${file.name || '未命名文件'}」超过 10MB，未添加`;
+      const kind = classifyFile(file);
+      const limit = kind === 'image' ? MAX_IMAGE_BYTES : MAX_FILE_SIZE;
+      if (Number(file.size) > limit) {
+        notice = `「${file.name || '未命名文件'}」超过 ${Math.round(limit / 1024 / 1024)}MB，未添加`;
         continue;
       }
-      const kind = classifyFile(file);
       let url = null;
       if (kind === 'image') {
         try { url = URL.createObjectURL(file); } catch { url = null; }
@@ -1527,10 +1568,13 @@
    * 失败（无 Image/canvas、SVG 渲染失败、尺寸异常）→ 返回空串，静默降级，不抛错。
    * 测试环境（node）没有 window/document，靠特性检测安全跳过。
    */
-  async function svgToPngDataUrl(att, read) {
+  async function svgToPngDataUrl(att, read, preloadedDataUrl) {
     try {
       if (typeof Image === 'undefined' || typeof document === 'undefined') return '';
-      const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
+      // Callers that already read the file pass `preloadedDataUrl` so the
+      // blob is never read twice (P2). Same read predicate as buildRequestBody.
+      const reader = read || attachmentToDataUrl;
+      const dataUrl = preloadedDataUrl || att.dataUrl || ((att.blob || att.url) ? await reader(att) : '');
       if (!dataUrl) return '';
       const img = new Image();
       img.src = dataUrl;
@@ -1542,17 +1586,35 @@
           img.onerror = () => reject(new Error('svg load failed'));
         });
       }
-      let w = img.naturalWidth || img.width || 0;
-      let h = img.naturalHeight || img.height || 0;
-      if (!w || !h || !Number.isFinite(w) || !Number.isFinite(h)) { w = 512; h = 512; }
+      const naturalW = img.naturalWidth || img.width || 0;
+      const naturalH = img.naturalHeight || img.height || 0;
+      // Cap the bitmap: a huge SVG (`width="20000"`) would otherwise allocate
+      // a gigantic canvas (P1-1). Aspect ratio preserved, never upscaled.
+      let { w, h } = fitRasterSize(naturalW, naturalH);
       const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return '';
-      ctx.drawImage(img, 0, 0, w, h);
-      const png = canvas.toDataURL('image/png');
-      return png && png.startsWith('data:image/png') ? png : '';
+      const render = () => {
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return '';
+        ctx.drawImage(img, 0, 0, w, h);
+        return canvas.toDataURL('image/png');
+      };
+      let png = render();
+      if (!png || !png.startsWith('data:image/png')) return '';
+      // P1-2: the server rejects any image > 4MB (which fails the whole turn).
+      // Downsample once when the PNG is too big; if it is STILL too big,
+      // degrade to '' — the original SVG still ships in files[], so sending
+      // must never fail because of the raster.
+      const bytes = dataUrlByteLength(png);
+      if (bytes > MAX_IMAGE_BYTES) {
+        const factor = Math.sqrt(MAX_IMAGE_BYTES / bytes) * 0.9;
+        w = Math.max(1, Math.floor(w * factor));
+        h = Math.max(1, Math.floor(h * factor));
+        png = render();
+        if (!png || !png.startsWith('data:image/png') || dataUrlByteLength(png) > MAX_IMAGE_BYTES) return '';
+      }
+      return png;
     } catch { return ''; }
   }
 
@@ -1570,26 +1632,27 @@
     const images = [];
     const files = [];
     for (const att of attachments || []) {
+      // A file attachment has url === null (only raster images get an object
+      // URL), so the read predicate must accept the retained File/Blob too —
+      // otherwise SVG / plain-file attachments were silently dropped (P0-2).
+      const dataUrl = att.dataUrl || ((att.blob || att.url) ? await read(att) : '');
+      if (!dataUrl) continue;
+      // Never send an upload over the server's 4MB cap (addFiles already
+      // pre-checks; this is the belt-and-braces guard for pasted/legacy atts).
+      if (dataUrlByteLength(dataUrl) > MAX_IMAGE_BYTES) continue;
       if (att.kind === 'image') {
-        const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
-        if (dataUrl) {
-          images.push(dataUrl);
-          // Raster images (PNG/JPG/...): give the model the image AND also store
-          // a copy to blob (files[]) so it persists for later reads / history.
-          files.push({ name: att.name, type: att.type || 'image/png', data: dataUrl });
-        }
-      } else if (att.kind === 'file') {
-        const dataUrl = att.dataUrl || (att.url ? await read(att) : '');
-        if (!dataUrl) continue;
+        images.push(dataUrl);
+        // Raster images (PNG/JPG/...): give the model the image AND also store
+        // a copy to blob (files[]) so it persists for later reads / history.
+        files.push({ name: att.name, type: att.type || 'image/png', data: dataUrl });
+      } else {
         const isSvg = isSvgAttachment(att);
         files.push({ name: att.name, type: att.type || (isSvg ? 'image/svg+xml' : ''), data: dataUrl });
         if (isSvg) {
-          const png = await rasterize(att, read);
-          if (png) images.push(png);
+          // Pass the already-read dataUrl so the blob is not read a second time.
+          const png = await rasterize(att, read, dataUrl);
+          if (png && dataUrlByteLength(png) <= MAX_IMAGE_BYTES) images.push(png);
         }
-      } else if (att.dataUrl) {
-        if (att.kind === 'image') images.push(att.dataUrl);
-        else files.push({ name: att.name, type: att.type || '', data: att.dataUrl });
       }
     }
     const body = { message: text };
@@ -2068,96 +2131,163 @@
     el.chatEmpty.hidden = true;
     el.messages.replaceChildren();
 
-    // 同一 turn 的 assistant 气泡映射（turn → 容器 a），用于把该轮工具行合并进
-    // 同一气泡，按 思考→工具→正文 顺序渲染（与实时流式一致），避免工具跑到正文之后、
-    // 多轮产生多个正文气泡。
+    // 归属/分组决策抽成纯函数（可单测）：返回有序渲染指令。
+    const ops = planHistoryOps(messages, s);
+    for (const op of ops) {
+      if (op.op === 'system') {
+        appendSystemRow(op.kind, op.content);
+        continue;
+      }
+      if (op.op === 'user') {
+        addHistoryUser(op.content);
+        continue;
+      }
+      if (op.op === 'tool-group') {
+        if (!op.tools.length) continue;
+        const g = document.createElement('div');
+        g.className = 'tool-group';
+        g.setAttribute('role', 'list');
+        withAutoScroll(() => el.messages.appendChild(g));
+        for (const toolMsg of op.tools) appendToolHistoryRow(toolMsg, null, g);
+        continue;
+      }
+      // assistant 气泡：同一 turn 的 思考 + 工具 + 正文 合并成一个气泡（与实时流式一致）。
+      let a = null;
+      if (op.reasoning) {
+        a = createAssistant();
+        const t = ensureThinking(a);
+        t.text.textContent = op.reasoning;
+        t.label.textContent = '已思考';
+        t.done = true;
+        setThinkingOpen(t, false);
+        if (op.content) {
+          const answer = ensureAnswer(a);
+          a.plainParagraphs = String(op.content).split('\n');
+          a.paragraphs = [];
+          setAnswerMarkdown(a, String(op.content));
+        }
+        a.finalized = true;
+        withAutoScroll(() => el.messages.appendChild(a.root));
+      } else if (op.content) {
+        a = appendHistoryAssistant(op.content);
+      }
+      if (a) {
+        for (const toolMsg of op.tools) appendToolHistoryRow(toolMsg, a);
+      }
+    }
+
+    if (el.messages.childElementCount === 0) el.chatEmpty.hidden = false;
+    scrollToBottom();
+  }
+
+  /**
+   * 纯函数历史规划器（暴露在 ALIVE_CORE 便于单测）：把 /history 的原始消息
+   * 列表翻译成有序的渲染指令，使「批次边界 / 工具归属 / 心跳抑制」规则可脱离
+   * DOM 测试。
+   *
+   * 指令（ops）：
+   *  - { op:'system', kind, content }      心跳 / 摘要 / 免打扰 系统行
+   *  - { op:'user', content }              用户气泡
+   *  - { op:'assistant', index, reasoning, content, tools:[msg,…] }
+   *      一个 assistant 气泡；tools 是归属它的工具行（渲染在正文之前）
+   *  - { op:'tool-group', tools:[msg,…] }  无归属工具，聚合成一个独立工具组
+   *
+   * 规则：
+   *  - `turn` 是「单次 /chat 请求内的轮次序号」（chat.ts 每次请求都从 1 重新
+   *    计数），所以 turn→气泡 映射在每个批次边界（user 行 / heartbeat 行）
+   *    必须清空，否则纯工具轮不产生 assistant 行时 turn=1 会命中上一次请求
+   *    的气泡（P1-4）。
+   *  - 没有 turn 的工具行（心跳轮）先缓存，归入下一个创建的 assistant 气泡；
+   *    遇到 user / heartbeat / summary 行时先把缓存冲刷成独立工具组（放在该行
+   *    之前），绝不泄漏进后续气泡（P1-3）。
+   *  - 「显示心跳」关闭时，属于心跳轮的缓存工具直接丢弃（不显示心跳工具）。
+   *  - 末尾兜底：剩余工具（如只有工具没有回复的回合）聚合成一个独立工具组。
+   */
+  function planHistoryOps(messages, settings) {
+    const s = settings || {};
+    const showHeartbeat = s.heartbeat !== false;
+    const showSummary = s.summary !== false;
+    const showTools = s.tools !== false;
+    const showThinking = s.thinking !== false;
+    const ops = [];
+    // turn（单次请求内的轮次序号）→ 该轮 assistant 指令
     const turnAssistants = new Map();
-    let lastTurn = null;
-    // 尚未遇到所属 assistant 气泡的工具记录（典型：heartbeat 轮 —— 心跳行 → 工具 → 最终回复，
-    // 工具记录没有 turn）。这些工具绝不能落到上一轮的 assistant 气泡里（那会把工具显示到
-    // 上一轮），先缓存，等下一个 assistant 气泡创建后再归入它。
-    const pendingTools = [];
-    const attachPendingTools = (a) => {
-      if (!a || pendingTools.length === 0) return;
-      for (const toolMsg of pendingTools) appendToolHistoryRow(toolMsg, a);
-      pendingTools.length = 0;
+    let pending = [];
+    // 见到心跳触发行之后、下一个真实 user 行之前为 true：期间的工具属于心跳轮。
+    let inHeartbeat = false;
+    const flushPending = (discard) => {
+      if (!pending.length) return;
+      if (!discard) ops.push({ op: 'tool-group', tools: pending });
+      pending = [];
     };
-    for (const m of messages) {
+    for (let index = 0; index < (messages || []).length; index++) {
+      const m = messages[index];
       const role = m.role;
       const kind = m.kind || role;
       const content = typeof m.content === 'string' ? m.content : (m.content ? JSON.stringify(m.content) : '');
       const reasoning = typeof m.reasoningContent === 'string' ? m.reasoningContent : '';
       const turn = (m.turn === undefined || m.turn === null) ? null : m.turn;
 
-      // 心跳 / 摘要：按各自开关可折叠显示
+      // 心跳：批次边界 + 系统行（按开关显示）
       if (kind === 'heartbeat') {
-        if (!s.heartbeat) continue;
-        appendSystemRow(kind, content);
+        flushPending(!showHeartbeat);
+        turnAssistants.clear();
+        inHeartbeat = true;
+        if (showHeartbeat) ops.push({ op: 'system', kind, content });
         continue;
       }
+      // 摘要：批次边界（冲刷此前缓存），按开关显示
       if (kind === 'summary') {
-        if (!s.summary) continue;
-        appendSystemRow(kind, content);
+        flushPending(inHeartbeat && !showHeartbeat);
+        if (showSummary) ops.push({ op: 'system', kind, content });
         continue;
       }
       if (kind === 'tool') {
-        // 用户关闭“显示工具调用”时不渲染历史中的工具卡片。
-        if (!s.tools) continue;
-        // 归入本 turn 的 assistant 气泡；没有就缓存，等下一个 assistant 气泡出现再归入
-        // （不能回退到上一轮气泡——那会把本轮的工具体显示到上一轮）。
-        let a = null;
-        if (turn !== null) a = turnAssistants.get(turn);
-        if (a) appendToolHistoryRow(m, a);
-        else pendingTools.push(m);
+        if (!showTools) continue;
+        // 归入本 turn 的 assistant 气泡；没有就缓存，等下一个 assistant 气泡
+        // 出现再归入（绝不回退到上一轮气泡）。
+        if (turn !== null) {
+          const target = turnAssistants.get(turn);
+          if (target) {
+            target.tools.push(m);
+            continue;
+          }
+        }
+        pending.push(m);
         continue;
       }
-
       if (role === 'user') {
+        // 批次边界：先把此前缓存冲刷成独立工具组（放在该行之前）。
+        flushPending(inHeartbeat && !showHeartbeat);
+        turnAssistants.clear();
+        inHeartbeat = false;
         if (kind === 'dnd-blocked') {
-          appendSystemRow('dnd-blocked', content);
+          ops.push({ op: 'system', kind, content });
           continue;
         }
-        addHistoryUser(content);
-        lastTurn = m.turn;
+        ops.push({ op: 'user', content });
         continue;
       }
-
       // assistant
-      const sourceLabel = CORE.sourceLabelOf(m);
-      // "显示心跳"关闭时，不显示心跳来源的回复（内容仍正常渲染，仅开关控制）。
-      if (sourceLabel === '心跳' && !s.heartbeat) continue;
-      let a = null;
-      if (reasoning && s.thinking) {
-        a = createAssistant();
-        const t = ensureThinking(a);
-        t.text.textContent = reasoning;
-        t.label.textContent = '已思考';
-        t.done = true;
-        setThinkingOpen(t, false);
-        if (content) {
-          const answer = ensureAnswer(a);
-          a.plainParagraphs = String(content).split('\n');
-          a.paragraphs = [];
-          setAnswerMarkdown(a, String(content));
-        }
-        a.finalized = true;
-        withAutoScroll(() => el.messages.appendChild(a.root));
-      } else if (content) {
-        a = appendHistoryAssistant(content);
-      }
-      if (a) {
-        if (turn !== null) turnAssistants.set(turn, a);
-        attachPendingTools(a);
-      }
-      lastTurn = m.turn;
+      const sourceLabel = sourceLabelOf(m);
+      // "显示心跳"关闭时，不显示心跳来源的回复。
+      if (sourceLabel === '心跳' && !showHeartbeat) continue;
+      const hasThinking = !!(reasoning && showThinking);
+      if (!hasThinking && !content) continue;
+      const op = {
+        op: 'assistant',
+        index,
+        reasoning: hasThinking ? reasoning : '',
+        content,
+        tools: pending,
+      };
+      pending = [];
+      ops.push(op);
+      if (turn !== null) turnAssistants.set(turn, op);
     }
-
-    // 兜底：仍未归入任何 assistant 气泡的工具（例如只有工具没有回复的回合），单独成组显示。
-    for (const toolMsg of pendingTools) appendToolHistoryRow(toolMsg, null);
-    pendingTools.length = 0;
-
-    if (el.messages.childElementCount === 0) el.chatEmpty.hidden = false;
-    scrollToBottom();
+    // 末尾兜底：剩余工具聚合成一个独立工具组（隐藏心跳轮的则丢弃）。
+    flushPending(inHeartbeat && !showHeartbeat);
+    return ops;
   }
 
   function addHistoryUser(content) {
@@ -2188,7 +2318,7 @@
    * 若 a 存在，则把工具行合并进该 assistant 气泡的工具组（保证 思考→工具→正文 顺序）；
    * 否则独立成组兜底。
    */
-  function appendToolHistoryRow(m, a) {
+  function appendToolHistoryRow(m, a, group) {
     const name = (m.metadata && m.metadata.toolName) || 'tool';
     // Structured args (new records) or parsed from the text line (older rows).
     let args = '';
@@ -2214,6 +2344,10 @@
       // 归入该轮 assistant 气泡的工具组（ensureToolGroup 保证插在正文之前、思考之后）。
       g = ensureToolGroup(a);
       withAutoScroll(() => { g.appendChild(row.row); });
+    } else if (group) {
+      // 独立工具组（多条无归属工具聚合成同一个组）。
+      g = group;
+      g.appendChild(row.row);
     } else {
       g = document.createElement('div');
       g.className = 'tool-group';

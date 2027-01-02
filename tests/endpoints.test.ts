@@ -1005,7 +1005,7 @@ describe('POST /chat', () => {
     assert.equal(calls, 1, 'only the gif turn reaches the gateway')
   })
 
-  test('rejects more than 3 images (P2-2)', async () => {
+  test('rejects more than 4 images (P2-2, aligned with frontend MAX_ATTACHMENTS=4)', async () => {
     const store = makeMockStore()
     let calls = 0
     mock.method(globalThis, 'fetch', async () => {
@@ -1016,9 +1016,9 @@ describe('POST /chat', () => {
     await assert.rejects(
       runChat(makeContext({ store, env: gatewayEnv() as Env }), {
         message: '看图',
-        images: Array.from({ length: 4 }, (_, i) => `data:image/png;base64,AAAA${i}`),
+        images: Array.from({ length: 5 }, (_, i) => `data:image/png;base64,AAAA${i}`),
       }),
-      /最多发送 3 张/,
+      /最多发送 4 张/,
     )
     assert.equal(calls, 0)
   })
@@ -1236,10 +1236,19 @@ describe('POST /chat', () => {
     assert.match(content, /blob key `uploads\//)
   })
 
-  test('M1: rejects sending images and files together (no orphaned blob, clear error)', async () => {
+  test('images + files together are accepted (200): image parts AND file reference both reach the model, metadata keeps both', async () => {
     const store = makeMockStore()
     const blob = makeMockBlobStore()
     injectBlobStoreForTesting(blob)
+    const bodies: Array<Record<string, unknown>> = []
+    mock.method(globalThis, 'fetch', async (_input: unknown, init?: RequestInit) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify(llmTextResponse('看到了图和文件。')), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+
     const res = await chatOnRequest(makeContext({
       store,
       env: gatewayEnv() as Env,
@@ -1250,13 +1259,97 @@ describe('POST /chat', () => {
         stream: false,
       },
     }))
-    assert.equal(res.status, 500)
-    const body = (await res.json()) as { ok?: boolean; error?: string }
-    assert.match(body.error ?? '', /图片和文件不能同时发送/)
-    // No blob was written and no user row persisted — nothing is orphaned.
+    assert.equal(res.status, 200)
+    const env = (await res.json()) as { ok?: boolean; reply?: string }
+    assert.equal(env.reply, '看到了图和文件。')
+
+    // The upload blob IS written (not orphaned) and the image-user row carries
+    // the file metadata alongside the image marker.
     const uploadKeys = [...blob.blobMap.keys()].filter((k) => k.includes('/uploads/'))
-    assert.equal(uploadKeys.length, 0, 'no upload blob is written for a rejected request')
-    assert.equal(store.messageLog.length, 0, 'no user row is persisted for a rejected request')
+    assert.equal(uploadKeys.length, 1, 'the uploaded file is persisted to the conversation-scoped blob')
+    const userRow = store.messageLog.find((row) => row.role === 'user' && row.metadata?.kind === 'image-user')
+    assert.ok(userRow, 'image-user row is persisted')
+    const meta = userRow?.metadata as {
+      hasImage?: boolean
+      files?: Array<{ key: string; name: string; mime: string; size: number }>
+    }
+    assert.equal(meta.hasImage, true)
+    assert.equal(meta.files?.length, 1)
+    assert.equal(meta.files?.[0]?.name, 'a.txt')
+    assert.equal(meta.files?.[0]?.mime, 'text/plain')
+    assert.match(meta.files?.[0]?.key ?? '', /uploads\//)
+
+    // Model content: one text part carrying the message + FILE_REFERENCE line,
+    // followed by the image_url part.
+    const last = (bodies[0]?.messages as Array<{ role: string; content: unknown }>).at(-1)
+    const parts = last?.content as Array<{ type: string; text?: string; image_url?: { url: string } }>
+    assert.ok(Array.isArray(parts))
+    assert.equal(parts.length, 2)
+    assert.equal(parts[0]?.type, 'text')
+    assert.match(parts[0]?.text ?? '', /^看图也带文件\n/)
+    assert.match(parts[0]?.text ?? '', /用户发送了文件[「“]a\.txt[」”]/)
+    assert.match(parts[0]?.text ?? '', /blob key `uploads\//)
+    assert.equal(parts[1]?.type, 'image_url')
+    assert.equal(parts[1]?.image_url?.url, 'data:image/png;base64,AAA')
+
+    // Persisted content array matches (loadMessages restores the parts on later turns).
+    const stored = JSON.parse(String(userRow?.content ?? '')) as Array<{ type: string; text?: string }>
+    assert.equal(stored.length, 2)
+    assert.equal(stored[0]?.type, 'text')
+    assert.match(stored[0]?.text ?? '', /用户发送了文件[「“]a\.txt[」”]/)
+    assert.equal(stored[1]?.type, 'image_url')
+  })
+
+  test('frontend maximum shape: 4 images + 4 files (each image also in files[]) is accepted', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mockGateway(llmTextResponse('收到。'))
+    const imgs = Array.from({ length: 4 }, (_, i) => `data:image/png;base64,${btoa(`img${i}`)}`)
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        message: '四张图',
+        images: imgs,
+        files: imgs.map((data, i) => ({ name: `img${i}.png`, type: 'image/png', data })),
+        stream: false,
+      },
+    }))
+    const payload = (await res.json()) as { ok?: boolean; reply?: string; error?: string }
+    assert.equal(res.status, 200, `unexpected error: ${payload.error ?? ''}`)
+    const uploadKeys = [...blob.blobMap.keys()].filter((k) => k.includes('/uploads/'))
+    assert.equal(uploadKeys.length, 4, 'all four image copies are stored as files')
+  })
+
+  test('a validation error (too many files) is a 400, not a 500', async () => {
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: {
+        message: 'x',
+        files: Array.from({ length: 5 }, () => 'data:text/plain;base64,QQ=='),
+        stream: false,
+      },
+    }))
+    assert.equal(res.status, 400)
+    const body = (await res.json()) as { ok?: boolean; error?: string }
+    assert.match(body.error ?? '', /最多发送 4 个文件/)
+  })
+
+  test('an empty request (no message, no attachments) is a 400', async () => {
+    const store = makeMockStore()
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '   ', stream: false },
+    }))
+    assert.equal(res.status, 400)
+    const body = (await res.json()) as { ok?: boolean; error?: string }
+    assert.match(body.error ?? '', /message is required/)
   })
 
   test('L2: a punctuation-only filename (no alphanumeric) falls back to "file" in the blob key', async () => {
@@ -1326,9 +1419,15 @@ describe('POST /chat', () => {
     await assert.rejects(
       runChat(ctx, {
         message: 'x',
-        files: ['data:text/plain;base64,QQ==', 'data:text/plain;base64,Qg==', 'data:text/plain;base64,Qw==', 'data:text/plain;base64,RA=='],
+        files: [
+          'data:text/plain;base64,QQ==',
+          'data:text/plain;base64,Qg==',
+          'data:text/plain;base64,Qw==',
+          'data:text/plain;base64,RA==',
+          'data:text/plain;base64,RQ==',
+        ],
       }),
-      /最多发送 3 个文件/,
+      /最多发送 4 个文件/,
     )
   })
 

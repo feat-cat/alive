@@ -25,6 +25,8 @@ EdgeOne Makers Functions (started on demand, no long-running process)
 
 The heartbeat's `replayMode` (replying to someone waiting) is **not distinguished by the `source` field**, but by the **trigger message content**: before appending the trigger message, `runHeartbeat` checks `hasPendingUserMessage` (whether the most recent non-structural store row is a real user message); if someone has not been replied to yet, the trigger message starts with `HEARTBEAT_REPLY_USER` ("reply to them now"), while the system prompt still only contains `HEARTBEAT_SYSTEM` — the two modes share the same heartbeat path.
 
+**The trigger message's `time:` line comes from atm's inbound message and is kept verbatim**: atm sends `[system: heartbeat]\ntime: …` (formatted with its `TIMEZONE` env var, e.g. `2027-01-02T00:00:05+08:00 (Asia/Shanghai)`); alive extracts it with `extractInboundTime` (regex `/^time:\s*(.+)$/m`) and reuses that value unchanged — offset and zone name are preserved, never regenerated. **Only when the inbound message has no `time:` line** does alive fall back to `zonedIsoNow(ALIVE_TZ)` (offset + zone name with a valid zone, UTC ISO `nowIso` otherwise). The `## 现状` section onward is assembled by alive. **Heartbeats have a 5-minute dedupe window** (`HEARTBEAT_DEDUPE_MS=5*60*1000`): `runHeartbeat` first reads the recent store rows; if a `kind:'heartbeat'` row already exists with a `createdAt` inside the last 5 minutes, the request is a retry (e.g. the previous turn ran 143s and its HTTP response was cut at the platform's ~120s ceiling, so atm retried 60s later) and it returns `{ ok: true, deduped: true, text: '' }` immediately — no trigger row, no LLM call, no diary. 5 minutes is far below the normal 4-hour heartbeat period, so regular wake-ups are unaffected.
+
 The currently routable entry points are `/chat`, `/file`, `/history`, `/stop`.
 
 ## System-prompt composition
@@ -48,6 +50,7 @@ All agent-facing prompt copy lives in the repo-root `prompts.json`, bundled into
 - `$TIME` — the current moment (`buildPersona` injects `现在是 YYYY-MM-DD 星期X HH:mm`).
 - `$MEMORY` — the MEMORY.md content (clamped to 6K, `clampMemoryForContext`).
 - `$LAST_ACTIVITY` — how long since the last activity ("X 分钟前 / X 小时前 / 从未" — "X minutes ago / X hours ago / never"; used only in the heartbeat trigger message).
+- The heartbeat trigger's `time:` line **reuses the value from atm's inbound message** (`extractInboundTime`, `/^time:\s*(.+)$/m`); alive does not regenerate it. Only when the inbound message has no `time:` line does it fall back to `zonedIsoNow(readTimeZone(context))` — `YYYY-MM-DDTHH:mm:ss±HH:MM (zone name)` when `ALIVE_TZ` is valid, otherwise UTC ISO (`…Z`).
 
 Assembly:
 

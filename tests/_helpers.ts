@@ -24,7 +24,7 @@ export interface MockStore extends StoreLike {
   logs: Map<string, StoreMessage[]>
   addMessage(
     conversationId: string,
-    message: { role: string; content: string; metadata?: Record<string, unknown> },
+    message: { role: string; content: string; metadata?: Record<string, unknown>; createdAt?: string },
   ): void
 }
 
@@ -49,7 +49,7 @@ export function makeMockStore(initialState: Record<string, Record<string, unknow
       role: message.role,
       content: message.content,
       metadata: message.metadata,
-      createdAt: new Date().toISOString(),
+      createdAt: message.createdAt ?? new Date().toISOString(),
     }
     messageLog.push(entry)
     const list = logs.get(conversationId) ?? []

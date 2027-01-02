@@ -57,7 +57,7 @@ EdgeOne Functions run in UTC. For Beijing time, set it in `.env.example` / `env 
 edgeone makers env set ALIVE_TZ Asia/Shanghai
 ```
 
-Unset = the function-local timezone. An invalid IANA name in `ALIVE_TZ` falls back to local. The timezone only affects the wall-clock text fed to the AI (`现在是 YYYY-MM-DD 星期X HH:mm`) and the calendar-day split of diary/archive files; it doesn't affect internal timestamps.
+Unset = the function-local timezone. An invalid IANA name in `ALIVE_TZ` falls back to local. The timezone only affects the wall-clock text fed to the AI (`现在是 YYYY-MM-DD 星期X HH:mm`), the heartbeat trigger message's `time:` line **fallback** (normally alive reuses the `time:` value from atm's inbound message verbatim; only when the inbound message has no `time:` line does it use `zonedIsoNow`: `YYYY-MM-DDTHH:mm:ss±HH:MM (zone name)` with a valid zone, UTC ISO otherwise) and the calendar-day split of diary/archive files; it doesn't affect internal timestamps.
 
 ## 4. Token auth
 

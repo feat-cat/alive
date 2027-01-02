@@ -25,6 +25,8 @@ EdgeOne Makers Functions（按需启动，无长驻进程）
 
 heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段区分**，而是靠**触发文本内容**：`runHeartbeat` 在追加触发消息前先检查 `hasPendingUserMessage`（最近一条非结构性的 store 行是否是真实的 user 消息），若有人还没被回复，触发消息开头换成 `HEARTBEAT_REPLY_USER`（"现在就回他"），系统提示词仍然只有 `HEARTBEAT_SYSTEM`——两个模式共享同一条心跳主线。
 
+**触发消息的 `time:` 行来自 atm 的入站消息并原样保留**：atm 发来 `[system: heartbeat]\ntime: …`（用它的 `TIMEZONE` 环境变量格式化，如 `2027-01-02T00:00:05+08:00 (Asia/Shanghai)`），alive 用 `extractInboundTime`（正则 `/^time:\s*(.+)$/m`）取出该 time 值原样沿用——偏移和时区名都保留，不重新生成。**仅当入站消息里没有 `time:` 行时** alive 才回退 `zonedIsoNow(ALIVE_TZ)`（合法时区带偏移+时区名，未设/非法回退 UTC ISO `nowIso`）。`## 现状` 及之后的部分由 alive 自己拼。**心跳有 5 分钟去重窗口**（`HEARTBEAT_DEDUPE_MS=5*60*1000`）：`runHeartbeat` 入口先读最近 store 行，若已有 `kind:'heartbeat'` 的行且其 `createdAt` 在 5 分钟内，说明这是一次重试（例如上一轮跑了 143s、HTTP 响应在平台 ~120s 上限被掐断后 atm 60s 后重发），直接返回 `{ ok: true, deduped: true, text: '' }`——不写触发消息、不调模型、不写日记。5 分钟远小于正常 4 小时心跳周期，不影响正常唤醒。
+
 当前可路由的入口是 `/chat`、`/file`、`/history`、`/stop`。
 
 ## system 提示词组成
@@ -48,6 +50,7 @@ heartbeat 的 `replayMode`（回复等待中的人）**不是靠 `source` 字段
 - `$TIME` — 当前时刻（`buildPersona` 注入 `现在是 YYYY-MM-DD 星期X HH:mm`）。
 - `$MEMORY` — MEMORY.md 内容（clamp 6K，`clampMemoryForContext`）。
 - `$LAST_ACTIVITY` — 距上次活动的描述（"X 分钟前 / X 小时前 / 从未"，仅 heartbeat 触发消息使用）。
+- 心跳触发消息里的 `time:` 行**沿用 atm 入站消息的值**（`extractInboundTime`，`/^time:\s*(.+)$/m`），alive 不重新生成；仅当入站消息无 `time:` 行时才回退 `zonedIsoNow(readTimeZone(context))`：`ALIVE_TZ` 合法时是 `YYYY-MM-DDTHH:mm:ss±HH:MM (时区名)`，否则是 UTC ISO（`…Z`）。
 
 拼装关系：
 

@@ -87,6 +87,65 @@ export function humanNowText(at: Date = new Date(), timeZone?: string): string {
 }
 
 /**
+ * Format an instant as an ISO-8601 timestamp **in the given IANA timezone**,
+ * with the numeric offset and the zone name appended:
+ *
+ *   2027-01-02T08:00:05+08:00 (Asia/Shanghai)
+ *
+ * This is what the heartbeat wake trigger's `time:` line shows the AI (so a
+ * wake at 12:00Z is not mistaken for noon when ALIVE_TZ=Asia/Shanghai). The
+ * offset is derived from the zoned wall-clock fields rendered by
+ * `Intl.DateTimeFormat` (wall-clock-as-UTC minus the real instant) — no
+ * dependency on the runtime's own local zone. An unset / whitespace-only /
+ * invalid timezone (or any Intl failure) falls back to `nowIso()` (UTC ISO).
+ */
+export function zonedIsoNow(timeZone?: string, at: Date = new Date()): string {
+  const zone = timeZone?.trim()
+  if (!zone) return at.toISOString()
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    })
+    const parts = new Map(formatter.formatToParts(at).map((part) => [part.type, part.value]))
+    const year = parts.get('year')
+    const month = parts.get('month')
+    const day = parts.get('day')
+    const hours = parts.get('hour')
+    const minutes = parts.get('minute')
+    const seconds = parts.get('second')
+    if (!year || !month || !day || !hours || !minutes || !seconds) return at.toISOString()
+    // Whole-second instant (Intl only renders seconds), so the offset math
+    // below is not skewed by the sub-second part of `at`.
+    const instantMs = Math.floor(at.getTime() / 1000) * 1000
+    const wallMs = Date.UTC(
+      Number(year),
+      Number(month) - 1,
+      Number(day),
+      Number(hours),
+      Number(minutes),
+      Number(seconds),
+    )
+    if (!Number.isFinite(wallMs)) return at.toISOString()
+    const offsetMinutes = Math.round((wallMs - instantMs) / 60_000)
+    const sign = offsetMinutes < 0 ? '-' : '+'
+    const absMinutes = Math.abs(offsetMinutes)
+    const offsetHours = String(Math.floor(absMinutes / 60)).padStart(2, '0')
+    const offsetRest = String(absMinutes % 60).padStart(2, '0')
+    return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}${sign}${offsetHours}:${offsetRest} (${zone})`
+  } catch {
+    // Invalid IANA timezone → fall back to the plain UTC ISO timestamp.
+    return at.toISOString()
+  }
+}
+
+/**
  * Build the static portion of the system prompt. It is just:
  *
  *   - the current moment (a true dynamic fact), and

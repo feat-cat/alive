@@ -35,7 +35,7 @@ import {
 } from './_shared.ts'
 import { type ChatResult } from './_llm.ts'
 import { TURN_ACTIVE_MS, chatCompletionWithVisionFallback } from './chat.ts'
-import { buildPersona, humanNowText, readTimeZone } from './_persona.ts'
+import { buildPersona, humanNowText, readTimeZone, zonedIsoNow } from './_persona.ts'
 import { prompt, replacePrompt } from './_prompts.ts'
 import { getState, updateState, type AgentState } from './_state.ts'
 import {
@@ -67,6 +67,19 @@ import { snapshotWorkspaceToBlob, workspaceRoot } from './_workspace-tools.ts'
  */
 export const HEARTBEAT_MAX_TURNS = 16
 
+/**
+ * Heartbeat dedupe window. The periodic wake-up normally fires every 4 hours,
+ * but alive-timekit-mcp retries a failed /chat heartbeat request after ~60s —
+ * and a slow heartbeat turn (e.g. 143s with sandbox work) gets its HTTP
+ * response cut at the platform's ~120s ceiling, so atm sees a failure and
+ * retries. Without dedupe that retry runs a SECOND full heartbeat turn minutes
+ * after the first. When the store already holds a `kind:'heartbeat'` trigger
+ * row newer than this window, the new request is acknowledged as a no-op
+ * (no trigger, no LLM call, no diary). 5 minutes >> 60s retry delay, and
+ * 5 minutes << 4h real period, so normal heartbeats are unaffected.
+ */
+export const HEARTBEAT_DEDUPE_MS = 5 * 60 * 1000
+
 export interface HeartbeatResult {
   /** The AI's actual free-form output (diary text, summary, ...). */
   text: string
@@ -81,6 +94,12 @@ export interface HeartbeatResult {
    * surfaces them here with their `/file?key=…` download URL.
    */
   files?: DeliverFile[]
+  /**
+   * True when this request was skipped because a heartbeat turn already ran
+   * within `HEARTBEAT_DEDUPE_MS` (see that constant). Nothing was persisted and
+   * no LLM call was made — the response is a bare success ack.
+   */
+  deduped?: boolean
 }
 
 /** Human "X 分钟/小时前" description for a persisted timestamp. */
@@ -119,15 +138,19 @@ const REPLY_USER_TRIGGER_OPENING = prompt('HEARTBEAT_REPLY_USER')
 const SOLITUDE_TRIGGER_OPENING = prompt('HEARTBEAT_SOLITUDE')
 
 /**
- * Build the heartbeat trigger message. It mimics the alive-timekit-mcp inbound wire format
- * (`[system: heartbeat]` + a `time:` line) so every wake reads the same way,
- * then appends the mode-specific guidance. In reply-user mode the opening line
- * switches to "answer the person waiting" and the closing guidance tells the AI
- * to talk rather than act alone; otherwise the solitude narrative is preserved.
- * The time/last-activity values are filled through `$TIME` / `$LAST_ACTIVITY`
- * placeholders defined in `prompts.json`.
+ * Build the heartbeat trigger message. It mimics the alive-timekit-mcp inbound
+ * wire format (`[system: heartbeat]` + a `time:` line) so every wake reads the
+ * same way, then appends the mode-specific guidance. In reply-user mode the
+ * opening line switches to "answer the person waiting" and the closing guidance
+ * tells the AI to talk rather than act alone; otherwise the solitude narrative
+ * is preserved.
+ *
+ * The `time:` value is the one atm sent in its inbound message — alive does NOT
+ * re-generate a wall clock here. It is passed in as `time` and substituted via
+ * the `$TIME` placeholder; the `## 现状` section (with `$LAST_ACTIVITY` from
+ * `state.lastActivityAt`) is the part alive itself appends.
  */
-function buildHeartbeatTrigger(state: AgentState, replyMode: boolean): string {
+function buildHeartbeatTrigger(state: AgentState, replyMode: boolean, time: string): string {
   const opening = replyMode ? REPLY_USER_TRIGGER_OPENING : SOLITUDE_TRIGGER_OPENING
   const trigger = [
     '[system: heartbeat]',
@@ -139,9 +162,52 @@ function buildHeartbeatTrigger(state: AgentState, replyMode: boolean): string {
     opening,
   ].join('\n')
   return replacePrompt(trigger, {
-    TIME: nowIso(),
+    TIME: time,
     LAST_ACTIVITY: timeAgo(state.lastActivityAt),
   })
+}
+
+/**
+ * Extract the `time:` line from an atm inbound heartbeat message
+ * (`[system: heartbeat]\ntime: …`). Returns the raw value after `time:` so a
+ * formatted local wall clock like `2027-01-02T00:00:05+08:00 (Asia/Shanghai)`
+ * — or a plain UTC ISO string — is preserved VERBATIM rather than re-generated
+ * by alive. Returns `undefined` when the message has no `time:` line. The
+ * separator is `[ \t]+` (NOT `\s*`) so a `time:` line with an EMPTY value
+ * (`time:\n## 现状`) does not swallow the next line into the capture — it must
+ * fall through to the `zonedIsoNow` fallback instead.
+ */
+function extractInboundTime(message?: string): string | undefined {
+  if (!message) return undefined
+  return message.match(/^time:[ \t]+(.+)$/m)?.[1]?.trim()
+}
+
+/**
+ * True when a heartbeat turn ALREADY ran within `HEARTBEAT_DEDUPE_MS` — i.e.
+ * the newest `kind:'heartbeat'` store row is newer than the dedupe window.
+ * alive-timekit-mcp retries a heartbeat whose HTTP response was cut at the
+ * platform ceiling; this guard keeps that retry from running a duplicate turn.
+ * The timestamp comes from the row's `createdAt` (ISO string → `Date.parse`);
+ * an unparseable value is treated as outside the window, and any read failure
+ * degrades to `false` (run the heartbeat as usual).
+ */
+async function hasRecentHeartbeat(context: MakersContext, conversationId: string): Promise<boolean> {
+  if (!context.store) return false
+  try {
+    const messages = await context.store.getMessages({ conversationId, limit: STORE_READ_LIMIT, order: 'desc' })
+    const cutoff = Date.now() - HEARTBEAT_DEDUPE_MS
+    for (const message of messages) {
+      const kind = (message.metadata as { kind?: unknown } | undefined)?.kind
+      if (kind !== 'heartbeat') continue
+      // `order: 'desc'` → the first heartbeat row is the newest one.
+      const ts = Date.parse(message.createdAt ?? '')
+      if (Number.isNaN(ts)) return false
+      return ts >= cutoff
+    }
+    return false
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -177,11 +243,28 @@ async function hasPendingUserMessage(context: MakersContext, conversationId: str
  */
 export async function runHeartbeat(
   context: MakersContext,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; message?: string } = {},
 ): Promise<HeartbeatResult> {
   const conversationId = SELF_ID
   const store = context.store
   if (!store) throw new Error('Store is not available in this context.')
+
+  // Dedupe: a heartbeat that already ran within `HEARTBEAT_DEDUPE_MS` means
+  // this request is almost certainly a retry after the platform cut the first
+  // HTTP response (a slow turn over ~120s). Ack it as a no-op — no trigger row,
+  // no LLM call, no diary — instead of running a duplicate turn.
+  if (await hasRecentHeartbeat(context, conversationId)) {
+    return {
+      text: '',
+      turns: 0,
+      toolCount: 0,
+      touchedSandbox: false,
+      savedFiles: 0,
+      now: nowIso(),
+      deduped: true,
+    }
+  }
+
   const state = await getState(context, conversationId)
 
   // Auto-compact the context store before reading the history.
@@ -198,7 +281,11 @@ export async function runHeartbeat(
   // part of `history`, so the AI perceives its own wake as a normal turn. In
   // reply-user mode the trigger switches to "answer the person waiting" and
   // the system prompt gains the chat conversation-mode section.
-  const trigger = buildHeartbeatTrigger(state, replyMode)
+  // The `time:` line comes from atm's inbound message (kept verbatim so its
+  // offset + zone name, e.g. `…+08:00 (Asia/Shanghai)`, survive); only when atm
+  // sent no `time:` line does alive fall back to generating one from `ALIVE_TZ`.
+  const time = extractInboundTime(options.message) ?? zonedIsoNow(readTimeZone(context))
+  const trigger = buildHeartbeatTrigger(state, replyMode, time)
   await persistHistory(context, conversationId, 'user', trigger, {
     kind: 'heartbeat',
     metadata: { kind: 'heartbeat' },

@@ -57,7 +57,7 @@ EdgeOne Functions 运行在 UTC。要北京时间，在 `.env.example` / `env se
 edgeone makers env set ALIVE_TZ Asia/Shanghai
 ```
 
-不设 = 函数本地时区。`ALIVE_TZ` 是无效 IANA 名时回落本地。时区只影响喂给 AI 的墙钟文本（`现在是 YYYY-MM-DD 星期X HH:mm`）与日记/归档的日历日切分，不影响内部时间戳。
+不设 = 函数本地时区。`ALIVE_TZ` 是无效 IANA 名时回落本地。时区只影响喂给 AI 的墙钟文本（`现在是 YYYY-MM-DD 星期X HH:mm`）、heartbeat 触发消息 `time:` 行的**回退生成**（正常情况下 alive 原样沿用 atm 入站消息里的 `time:` 值；仅当入站消息无 `time:` 行时才 `zonedIsoNow`：合法时区为 `YYYY-MM-DDTHH:mm:ss±HH:MM (时区名)`，未设/非法回退 UTC ISO）与日记/归档的日历日切分，不影响内部时间戳。
 
 ## 4. Token 鉴权
 

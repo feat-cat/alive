@@ -9,12 +9,16 @@
  *      turn (up to 30 minutes, ALIVE_TURN_TIMEOUT_MS=0) isn't cut off by the
  *      platform before the frontend has a chance to render it.
  */
-import { describe, test } from 'node:test'
+import { afterEach, describe, mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { onRequest as chatOnRequest } from '../agents/chat.ts'
+import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
+import type { Env } from '../agents/_shared.ts'
+import { gatewayEnv, makeContext, makeMockBlobStore, makeMockStore } from './_helpers.ts'
 
 const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -56,13 +60,47 @@ interface AliveCore {
     text: string,
     attachments: Array<Record<string, unknown>>,
     toDataUrl?: (att: Record<string, unknown>) => Promise<string>,
-    svgToPng?: (att: Record<string, unknown>, read?: (att: Record<string, unknown>) => Promise<string>) => Promise<string>,
+    svgToPng?: (
+      att: Record<string, unknown>,
+      read?: (att: Record<string, unknown>) => Promise<string>,
+      preloadedDataUrl?: string,
+    ) => Promise<string>,
   ) => Promise<{ message: string; images?: string[]; files?: Array<{ name: string; type: string; data: string }> }>
   isSvgAttachment: (att: Record<string, unknown>) => boolean
-  svgToPngDataUrl: (att: Record<string, unknown>, read?: (att: Record<string, unknown>) => Promise<string>) => Promise<string>
+  svgToPngDataUrl: (
+    att: Record<string, unknown>,
+    read?: (att: Record<string, unknown>) => Promise<string>,
+    preloadedDataUrl?: string,
+  ) => Promise<string>
+  dataUrlByteLength: (dataUrl: string) => number
+  fitRasterSize: (w: number, h: number, maxEdge?: number, maxArea?: number) => { w: number; h: number }
+  planHistoryOps: (messages: Array<Record<string, unknown>>, settings?: Record<string, unknown>) => HistoryOp[]
   safeHref: (url: string) => string | null
   parseInline: (src: string) => InlineToken[]
   markdownToBlocks: (md: string) => MarkdownBlock[]
+}
+
+interface HistoryOp {
+  op: 'system' | 'user' | 'assistant' | 'tool-group'
+  kind?: string
+  content?: string
+  reasoning?: string
+  tools?: Array<Record<string, unknown>>
+}
+
+/** Minimal history row factory for planHistoryOps tests. */
+function row(role: string, content: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { role, content, ...extra }
+}
+
+function toolRow(toolName: string, turn?: number): Record<string, unknown> {
+  return {
+    role: 'assistant',
+    kind: 'tool',
+    content: `工具调用 ${toolName} 参数={}`,
+    metadata: { kind: 'tool', toolName },
+    ...(turn === undefined ? {} : { turn }),
+  }
 }
 
 describe('edgeone.json agents.timeout', () => {
@@ -340,6 +378,240 @@ describe('ALIVE_CORE (public/app.js pure helpers)', () => {
     assert.equal(c.isSvgAttachment({ name: 'logo.png', type: 'image/png' }), false)
     assert.equal(c.isSvgAttachment({ name: 'doc.pdf', type: 'application/pdf' }), false)
     assert.equal(c.isSvgAttachment({}), false)
+  })
+})
+
+describe('ALIVE_CORE buildRequestBody / svg raster limits (P0-2, P1-1, P1-2)', () => {
+  test('P0-2: file attachments with url:null + retained blob are read (SVG → files[] + raster images[], plain file → files[])', async () => {
+    const c = await core
+    const atts = [
+      // Real shape produced by addFiles: only raster images get an object URL.
+      { kind: 'file', url: null, blob: { name: 'a.svg', type: 'image/svg+xml' }, name: 'a.svg', type: 'image/svg+xml' },
+      { kind: 'file', url: null, blob: { name: 'b.txt', type: 'text/plain' }, name: 'b.txt', type: 'text/plain' },
+    ]
+    const reads: string[] = []
+    const body = await c.buildRequestBody(
+      'hi',
+      atts,
+      async (att) => {
+        reads.push(String(att.name))
+        if (att.name === 'a.svg') return 'data:image/svg+xml;base64,SVGA'
+        return 'data:text/plain;base64,QQ=='
+      },
+      async () => 'data:image/png;base64,PNG',
+    )
+    assert.deepEqual(reads, ['a.svg', 'b.txt'], 'every attachment is read exactly once')
+    assert.deepEqual(body.files, [
+      { name: 'a.svg', type: 'image/svg+xml', data: 'data:image/svg+xml;base64,SVGA' },
+      { name: 'b.txt', type: 'text/plain', data: 'data:text/plain;base64,QQ==' },
+    ])
+    assert.deepEqual(body.images, ['data:image/png;base64,PNG'])
+  })
+
+  test('P2: the SVG blob is not read twice — the already-read dataUrl is handed to the rasterizer', async () => {
+    const c = await core
+    let reads = 0
+    let seenPreloaded = ''
+    const atts = [{ kind: 'file', url: null, blob: { name: 'a.svg' }, name: 'a.svg', type: 'image/svg+xml' }]
+    const body = await c.buildRequestBody(
+      'hi',
+      atts,
+      async () => {
+        reads += 1
+        return 'data:image/svg+xml;base64,SVGA'
+      },
+      async (_att, _read, preloaded) => {
+        seenPreloaded = String(preloaded || '')
+        return 'data:image/png;base64,PNG'
+      },
+    )
+    assert.equal(reads, 1)
+    assert.equal(seenPreloaded, 'data:image/svg+xml;base64,SVGA')
+    assert.deepEqual(body.images, ['data:image/png;base64,PNG'])
+  })
+
+  test('P1-1: fitRasterSize caps a huge SVG (20000×20000) to the edge/area budget and never upscales', async () => {
+    const c = await core
+    const huge = c.fitRasterSize(20000, 20000)
+    assert.ok(Math.max(huge.w, huge.h) <= 1568, 'long edge capped at 1568')
+    assert.ok(huge.w * huge.h <= 4_000_000, 'total pixels capped at 4e6')
+    assert.equal(huge.w, huge.h, 'aspect ratio preserved for a square')
+    const wide = c.fitRasterSize(4000, 1000)
+    assert.equal(Math.max(wide.w, wide.h), 1568)
+    assert.ok(Math.abs(wide.w / wide.h - 4) < 0.01)
+    // Small images are left alone (no upscale).
+    assert.deepEqual(c.fitRasterSize(100, 50), { w: 100, h: 50 })
+    // Invalid dimensions fall back to a safe default.
+    assert.deepEqual(c.fitRasterSize(0, 0), { w: 512, h: 512 })
+  })
+
+  test('P1-2: dataUrlByteLength approximates decoded bytes and oversized images are dropped from the request', async () => {
+    const c = await core
+    assert.equal(c.dataUrlByteLength('data:image/png;base64,AAAA'), 3)
+    assert.equal(c.dataUrlByteLength('data:text/plain;base64,QQ=='), 1)
+    assert.equal(c.dataUrlByteLength(''), 0)
+    // An image over the server's 4MB cap is skipped rather than failing the whole request.
+    const big = `data:image/png;base64,${'A'.repeat(5_600_000)}`
+    const body = await c.buildRequestBody(
+      'hi',
+      [{ kind: 'image', url: 'blob:x', name: 'huge.png', type: 'image/png' }],
+      async () => big,
+    )
+    assert.equal(body.images, undefined)
+    assert.equal(body.files, undefined)
+  })
+
+  test('P1-2: a rasterizer PNG over 4MB is not pushed into images[]', async () => {
+    const c = await core
+    const hugePng = `data:image/png;base64,${'A'.repeat(5_600_000)}`
+    const body = await c.buildRequestBody(
+      'hi',
+      [{ kind: 'file', url: null, blob: { name: 'a.svg' }, name: 'a.svg', type: 'image/svg+xml' }],
+      async () => 'data:image/svg+xml;base64,SVGA',
+      async () => hugePng,
+    )
+    assert.equal(body.images, undefined, 'oversized raster is dropped')
+    assert.equal(body.files?.length, 1, 'the original SVG still ships as a file')
+  })
+
+  test('svgToPngDataUrl accepts a preloaded dataUrl without reading again', async () => {
+    const c = await core
+    let reads = 0
+    const png = await c.svgToPngDataUrl(
+      { kind: 'file', name: 'x.svg', type: 'image/svg+xml', url: null, blob: { name: 'x.svg' } },
+      async () => {
+        reads += 1
+        return 'data:image/svg+xml;base64,SVGA'
+      },
+      'data:image/svg+xml;base64,SVGA',
+    )
+    assert.equal(png, '')
+    assert.equal(reads, 0)
+  })
+})
+
+describe('ALIVE_CORE planHistoryOps (P1-3, P1-4)', () => {
+  test('P1-3: a heartbeat turn with tools but no reply flushes as a standalone group before the next user row', async () => {
+    const c = await core
+    const messages = [
+      row('user', '心跳', { kind: 'heartbeat' }),
+      toolRow('blob_write'),
+      row('user', '你好'),
+      row('assistant', '你好呀', { turn: 1 }),
+    ]
+    const ops = c.planHistoryOps(messages, { heartbeat: true, tools: true })
+    assert.deepEqual(ops.map((o) => o.op), ['system', 'tool-group', 'user', 'assistant'])
+    assert.equal(ops[1].tools?.length, 1)
+    assert.equal(ops[3].tools?.length, 0, 'the heartbeat tool never leaks into the next user bubble')
+  })
+
+  test('P1-3: with heartbeat display off, heartbeat tools are discarded (not shown, not attached)', async () => {
+    const c = await core
+    const messages = [
+      row('user', '问', { turn: 1 }),
+      row('assistant', '答', { turn: 1 }),
+      row('user', '心跳', { kind: 'heartbeat' }),
+      toolRow('blob_write'),
+      row('user', '你好'),
+      row('assistant', '你好呀', { turn: 1 }),
+    ]
+    const ops = c.planHistoryOps(messages, { heartbeat: false, tools: true })
+    assert.deepEqual(ops.map((o) => o.op), ['user', 'assistant', 'user', 'assistant'])
+    assert.equal(ops[1].tools?.length, 0)
+    assert.equal(ops[3].tools?.length, 0)
+  })
+
+  test('P1-4: a pure tool turn does not reuse the previous request\'s turn=1 bubble', async () => {
+    const c = await core
+    // Request 1: user + assistant(turn 1).
+    // Request 2: pure tool turn (tools tagged turn 1, no assistant row).
+    // Request 3: user + assistant(turn 1) — its own turn counter restarts at 1.
+    const messages = [
+      row('user', 'q1', { turn: 1 }),
+      row('assistant', 'a1', { turn: 1 }),
+      row('user', 'q2', { turn: 1 }),
+      toolRow('blob_read', 1),
+      row('user', 'q3', { turn: 1 }),
+      row('assistant', 'a3', { turn: 1 }),
+    ]
+    const ops = c.planHistoryOps(messages, { heartbeat: true, tools: true })
+    assert.deepEqual(ops.map((o) => o.op), ['user', 'assistant', 'user', 'tool-group', 'user', 'assistant'])
+    assert.equal(ops[1].tools?.length, 0, 'a1 must not receive request 2\'s tool')
+    assert.equal(ops[3].tools?.length, 1, 'the orphan tool flushes before q3')
+    assert.equal(ops[5].tools?.length, 0, 'a3 must not receive request 2\'s tool')
+  })
+
+  test('same-request tools (turn tagged) attach to that turn\'s assistant bubble', async () => {
+    const c = await core
+    const messages = [
+      row('user', 'q', { turn: 1 }),
+      toolRow('blob_read', 1),
+      row('assistant', 'a', { turn: 1 }),
+    ]
+    const ops = c.planHistoryOps(messages, { heartbeat: true, tools: true })
+    assert.deepEqual(ops.map((o) => o.op), ['user', 'assistant'])
+    assert.equal(ops[1].tools?.length, 1)
+  })
+
+  test('multiple orphan tools aggregate into ONE standalone group (tail fallback)', async () => {
+    const c = await core
+    const messages = [row('user', 'q', { turn: 1 }), toolRow('a', 1), toolRow('b', 1)]
+    const ops = c.planHistoryOps(messages, { heartbeat: true, tools: true })
+    assert.deepEqual(ops.map((o) => o.op), ['user', 'tool-group'])
+    assert.equal(ops[1].tools?.length, 2)
+  })
+
+  test('heartbeat reply is suppressed when heartbeat display is off, but kept when on', async () => {
+    const c = await core
+    const messages = [
+      row('user', '心跳', { kind: 'heartbeat' }),
+      toolRow('blob_write'),
+      { role: 'assistant', content: '心跳回复', metadata: { logKind: 'heartbeat' } },
+    ]
+    const off = c.planHistoryOps(messages, { heartbeat: false, tools: true })
+    assert.deepEqual(off, [])
+    const on = c.planHistoryOps(messages, { heartbeat: true, tools: true })
+    assert.deepEqual(on.map((o) => o.op), ['system', 'assistant'])
+    assert.equal(on[1].tools?.length, 1, 'heartbeat tools attach to the heartbeat reply bubble')
+  })
+})
+
+describe('buildRequestBody → POST /chat integration (P0-1 regression)', () => {
+  afterEach(() => {
+    mock.restoreAll()
+    injectBlobStoreForTesting(null)
+  })
+
+  test('a frontend-shaped body with images[] and files[] both filled is accepted with 200', async () => {
+    const c = await core
+    const store = makeMockStore()
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    mock.method(globalThis, 'fetch', async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }))
+    // A raster image (images[] + files[]) and an SVG file (files[]; the raster
+    // step degrades to '' in node, so it contributes files[] only here).
+    const body = await c.buildRequestBody(
+      '看图',
+      [
+        { kind: 'image', url: 'blob:x', name: 'a.png', type: 'image/png' },
+        { kind: 'file', url: null, blob: { name: 'a.svg' }, name: 'a.svg', type: 'image/svg+xml' },
+      ],
+      async (att) => (att.kind === 'image' ? 'data:image/png;base64,AAAA' : 'data:image/svg+xml;base64,PHN2Zz4='),
+    )
+    assert.deepEqual(body.images, ['data:image/png;base64,AAAA'])
+    assert.equal(body.files?.length, 2)
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { ...body, stream: false },
+    }))
+    assert.equal(res.status, 200)
+    const uploadKeys = [...blob.blobMap.keys()].filter((k) => k.includes('/uploads/'))
+    assert.equal(uploadKeys.length, 2)
   })
 })
 

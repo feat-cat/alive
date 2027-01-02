@@ -17,6 +17,7 @@ import { beforeEach, afterEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
 import { injectBlobStoreForTesting } from '../agents/_blob-tools.ts'
+import { onRequest as chatOnRequest } from '../agents/chat.ts'
 import { runHeartbeat, HEARTBEAT_SYSTEM } from '../agents/heartbeat.ts'
 import { setLlmRetryForTesting } from '../agents/_llm.ts'
 import { dateKey, INITIAL_MEMORY_SEED } from '../agents/_memory.ts'
@@ -842,8 +843,14 @@ describe('runHeartbeat', () => {
     assert.ok(memory.includes('我认识的人'))
     assert.ok(memory.includes('我学会的事'))
 
+    // Age the first heartbeat's rows out of the 5-minute dedupe window so the
+    // second run is a real heartbeat turn, not a dedupe no-op.
+    const oldStamp = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    for (const message of store.logs.get(SELF_ID) ?? []) message.createdAt = oldStamp
+
     // A second heartbeat never overwrites the (now user-owned) memory.
     await runHeartbeat(context)
+    assert.equal(gateway.calls, 2)
     assert.equal(blob.blobMap.get('memory/MEMORY.md'), memory)
   })
 
@@ -938,8 +945,10 @@ describe('heartbeat reply-user awareness', () => {
 
   test('skips prior heartbeat triggers to find the real user message beneath them', async () => {
     const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
-    store.addMessage(SELF_ID, { role: 'user', content: '[system: heartbeat]\n此刻想做什么就做什么。', metadata: { kind: 'heartbeat' } })
-    store.addMessage(SELF_ID, { role: 'assistant', content: '早前心跳输出', metadata: { kind: 'heartbeat' } })
+    // Old heartbeat rows (1h ago) so they sit OUTSIDE the 5-minute dedupe window.
+    const anHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    store.addMessage(SELF_ID, { role: 'user', content: '[system: heartbeat]\n此刻想做什么就做什么。', metadata: { kind: 'heartbeat' }, createdAt: anHourAgo })
+    store.addMessage(SELF_ID, { role: 'assistant', content: '早前心跳输出', metadata: { kind: 'heartbeat' }, createdAt: anHourAgo })
     store.addMessage(SELF_ID, { role: 'user', content: '你看到我的消息了吗？', metadata: {} })
     const { decision } = await runDecisionWith(store)
 
@@ -986,5 +995,174 @@ describe('heartbeat reply-user awareness', () => {
     const system = decision.messages.find((message) => message.role === 'system')
     assert.ok(system, 'a system message exists')
     assert.doesNotMatch(system.content, /有人正在和你说话/)
+  })
+})
+
+describe('heartbeat trigger time', () => {
+  /** Run one heartbeat with the given env + inbound message and return the persisted trigger text. */
+  async function triggerFrom(env: Env, message?: string): Promise<string> {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    injectBlobStoreForTesting(makeMockBlobStore())
+    mockGateway(llmTextResponse('嗯。'))
+    await runHeartbeat(makeContext({ store, env }), { message })
+    const trigger = store.messageLog.find(
+      (message) => (message.metadata as { kind?: string } | undefined)?.kind === 'heartbeat',
+    )
+    assert.ok(trigger, 'the wake trigger row is persisted')
+    return trigger.content
+  }
+
+  test('ALIVE_TZ=Asia/Shanghai renders the time line with +08:00 and the zone name', async () => {
+    const trigger = await triggerFrom({ ...gatewayEnv(), ALIVE_TZ: 'Asia/Shanghai' } as Env)
+    assert.match(trigger, /^time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00 \(Asia\/Shanghai\)$/m)
+  })
+
+  test('unset ALIVE_TZ falls back to the UTC ISO time line', async () => {
+    const trigger = await triggerFrom(gatewayEnv() as Env)
+    assert.match(trigger, /^time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/m)
+  })
+
+  test('an invalid ALIVE_TZ falls back to the UTC ISO time line', async () => {
+    const trigger = await triggerFrom({ ...gatewayEnv(), ALIVE_TZ: 'Bad/Zone' } as Env)
+    assert.match(trigger, /^time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/m)
+  })
+
+  test('an inbound message with a time line keeps that time VERBATIM (offset + zone name survive)', async () => {
+    const trigger = await triggerFrom(
+      { ...gatewayEnv(), ALIVE_TZ: 'UTC' } as Env,
+      '[system: heartbeat]\ntime: 2027-01-02T00:00:05+08:00 (Asia/Shanghai)',
+    )
+    assert.match(trigger, /^time: 2027-01-02T00:00:05\+08:00 \(Asia\/Shanghai\)$/m)
+    // ALIVE_TZ=UTC must NOT override atm's +08:00 line.
+    assert.ok(!trigger.includes('Z\n'), 'no UTC fallback was generated')
+  })
+
+  test('an inbound message with a plain UTC time line keeps it verbatim', async () => {
+    const trigger = await triggerFrom(
+      { ...gatewayEnv(), ALIVE_TZ: 'Asia/Shanghai' } as Env,
+      '[system: heartbeat]\ntime: 2027-01-02T00:00:05Z',
+    )
+    assert.match(trigger, /^time: 2027-01-02T00:00:05Z$/m)
+  })
+
+  test('an inbound message WITHOUT a time line falls back to zonedIsoNow(ALIVE_TZ)', async () => {
+    const trigger = await triggerFrom(
+      { ...gatewayEnv(), ALIVE_TZ: 'Asia/Shanghai' } as Env,
+      '[system: heartbeat]\n此刻想做什么就做什么。',
+    )
+    assert.match(trigger, /^time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00 \(Asia\/Shanghai\)$/m)
+  })
+
+  test('a valueless time: line followed by a ## 现状 heading falls back to zonedIsoNow (does not swallow the heading)', async () => {
+    const trigger = await triggerFrom(
+      { ...gatewayEnv(), ALIVE_TZ: 'Asia/Shanghai' } as Env,
+      '[system: heartbeat]\ntime:\n## 现状\n- 距上次活动：刚刚',
+    )
+    // The empty `time:` line must NOT capture the next line (`## 现状 …`) as the
+    // value; it should be treated as absent and fall back to zonedIsoNow(ALIVE_TZ).
+    // (The `## 现状` heading in the input is never consumed as the time value —
+    // alive re-assembles its own `## 现状` section below a fresh time line.)
+    assert.match(trigger, /^time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00 \(Asia\/Shanghai\)$/m)
+    assert.doesNotMatch(trigger, /^time: ## 现状/m)
+  })
+})
+
+describe('heartbeat dedupe (HEARTBEAT_DEDUPE_MS)', () => {
+  test('a heartbeat row within 5 minutes skips the whole turn (no trigger, no LLM, no diary)', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    const blob = makeMockBlobStore()
+    injectBlobStoreForTesting(blob)
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: '[system: heartbeat]\ntime: 2027-01-01T20:00:08.000Z',
+      metadata: { kind: 'heartbeat' },
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+    })
+    const gateway = mockGateway(llmTextResponse('不应出现'))
+
+    const result = await runHeartbeat(withGatewayEnv(store))
+
+    assert.equal(result.deduped, true)
+    assert.equal(result.text, '')
+    assert.equal(result.turns, 0)
+    assert.equal(gateway.calls, 0)
+    // No new trigger row and no assistant log row.
+    assert.equal(store.messageLog.length, 1)
+    // No diary / memory write happened either.
+    assert.equal(blob.blobMap.size, 0)
+  })
+
+  test('a heartbeat row older than the window runs a normal turn', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    injectBlobStoreForTesting(makeMockBlobStore())
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: '[system: heartbeat]\ntime: 2027-01-01T16:00:00.000Z',
+      metadata: { kind: 'heartbeat' },
+      createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+    })
+    const gateway = mockGateway(llmTextResponse('新的一轮心跳。'))
+
+    const result = await runHeartbeat(withGatewayEnv(store))
+
+    assert.notEqual(result.deduped, true)
+    assert.equal(result.turns, 1)
+    assert.equal(gateway.calls, 1)
+    // Old trigger + new trigger + assistant log.
+    assert.equal(store.messageLog.length, 3)
+  })
+
+  test('no heartbeat rows in the store runs a normal turn', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    injectBlobStoreForTesting(makeMockBlobStore())
+    store.addMessage(SELF_ID, { role: 'user', content: '你好', metadata: {} })
+    const gateway = mockGateway(llmTextResponse('在的。'))
+
+    const result = await runHeartbeat(withGatewayEnv(store))
+
+    assert.notEqual(result.deduped, true)
+    assert.equal(gateway.calls, 1)
+    assert.equal(result.turns, 1)
+  })
+
+  test('an unparseable createdAt on the heartbeat row is treated as outside the window', async () => {
+    const store = makeMockStore({ [SELF_ID]: { [SELF_STATE_KEY]: defaultSelfState() } })
+    injectBlobStoreForTesting(makeMockBlobStore())
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: '[system: heartbeat]',
+      metadata: { kind: 'heartbeat' },
+      createdAt: 'not-a-date',
+    })
+    const gateway = mockGateway(llmTextResponse('照常跑一轮。'))
+
+    const result = await runHeartbeat(withGatewayEnv(store))
+
+    assert.notEqual(result.deduped, true)
+    assert.equal(gateway.calls, 1)
+  })
+
+  test('/chat source=heartbeat returns a deduped ack inside the window', async () => {
+    const store = makeMockStore()
+    injectBlobStoreForTesting(makeMockBlobStore())
+    store.addMessage(SELF_ID, {
+      role: 'user',
+      content: '[system: heartbeat]',
+      metadata: { kind: 'heartbeat' },
+      createdAt: new Date(Date.now() - 30_000).toISOString(),
+    })
+    const gateway = mockGateway(llmTextResponse('不应出现'))
+
+    const res = await chatOnRequest(makeContext({
+      store,
+      env: gatewayEnv() as Env,
+      body: { message: '[system: heartbeat]', source: 'heartbeat' },
+    }))
+
+    assert.equal(res.status, 200)
+    const body = await res.json() as Record<string, unknown>
+    assert.equal(body.deduped, true)
+    assert.equal(body.text, '')
+    assert.equal(gateway.calls, 0)
   })
 })

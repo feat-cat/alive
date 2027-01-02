@@ -494,6 +494,18 @@ export function jsonOk(payload: Record<string, unknown>): Response {
   })
 }
 
+/**
+ * A user-facing input validation failure (empty message, unsupported/oversized
+ * upload, too many attachments, …). `errorResponse` maps it to HTTP 400 so a
+ * client can tell "the request itself was wrong" from an internal 500.
+ */
+export class ValidationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ValidationError'
+  }
+}
+
 /** Map any thrown error to a stable JSON error response (rule #11: never crash). */
 export function errorResponse(error: unknown): Response {
   const message = error instanceof Error ? error.message : String(error)
@@ -509,6 +521,8 @@ export function errorResponse(error: unknown): Response {
       /aborted/i.test(message)
     return jsonError(499, generic ? 'Request aborted' : message)
   }
+  // Input validation failures are the caller's fault: 400, not 500.
+  if (error instanceof ValidationError) return jsonError(400, message)
   return jsonError(500, message)
 }
 

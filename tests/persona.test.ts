@@ -4,7 +4,7 @@
  */
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildPersona, humanNowText, readTimeZone, type PersonaInput } from '../agents/_persona.ts'
+import { buildPersona, humanNowText, readTimeZone, zonedIsoNow, type PersonaInput } from '../agents/_persona.ts'
 import { makeContext } from './_helpers.ts'
 
 describe('buildPersona', () => {
@@ -79,6 +79,46 @@ describe('humanNowText', () => {
   test('a whitespace-only timezone behaves like no timezone', () => {
     const text = humanNowText(new Date('2026-10-01T06:07:00Z'), '   ')
     assert.match(text, /^\d{4}-\d{2}-\d{2} 星期[日一二三四五六] \d{2}:\d{2}$/)
+  })
+})
+
+describe('zonedIsoNow', () => {
+  test('renders an ISO timestamp in the IANA zone with offset and zone name', () => {
+    // 2027-01-02T00:00:05Z == 2027-01-02 08:00:05 in Asia/Shanghai (UTC+8).
+    assert.equal(
+      zonedIsoNow('Asia/Shanghai', new Date('2027-01-02T00:00:05Z')),
+      '2027-01-02T08:00:05+08:00 (Asia/Shanghai)',
+    )
+  })
+
+  test('handles a negative offset and a half-hour offset', () => {
+    // 2027-01-02T00:00:05Z == 2027-01-01 19:00:05 in America/New_York (UTC-5 in January).
+    assert.equal(
+      zonedIsoNow('America/New_York', new Date('2027-01-02T00:00:05Z')),
+      '2027-01-01T19:00:05-05:00 (America/New_York)',
+    )
+    // 2027-01-02T00:00:05Z == 2027-01-02 05:30:05 in Asia/Kolkata (UTC+5:30).
+    assert.equal(
+      zonedIsoNow('Asia/Kolkata', new Date('2027-01-02T00:00:05Z')),
+      '2027-01-02T05:30:05+05:30 (Asia/Kolkata)',
+    )
+  })
+
+  test('falls back to the UTC ISO timestamp when the zone is unset, blank or invalid', () => {
+    const at = new Date('2027-01-02T00:00:05.123Z')
+    for (const zone of [undefined, '', '   ', 'Bad/Zone']) {
+      const text = zonedIsoNow(zone, at)
+      assert.equal(text, at.toISOString())
+      assert.match(text, /Z$/)
+    }
+  })
+
+  test('uses the current instant when no Date is passed', () => {
+    const before = Date.now()
+    const text = zonedIsoNow('Asia/Shanghai')
+    const parsed = Date.parse(text.replace(' (Asia/Shanghai)', ''))
+    assert.ok(Number.isFinite(parsed))
+    assert.ok(Math.abs(parsed - before) < 5000)
   })
 })
 

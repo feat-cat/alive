@@ -20,6 +20,14 @@
  * history as a JSON string with `metadata.kind:'image-user'`, so later turns
  * replay the picture to vision-capable models.
  *
+ * Files: the request body may also carry `files: []` (data URLs or
+ * `{ name, type, data }`), persisted to the conversation-scoped blob under
+ * `uploads/`. `images` and `files` MAY arrive together: the frontend sends each
+ * raster image in both arrays (vision + blob copy) and an SVG as a file plus a
+ * rasterized PNG. The text part of the content array carries the message AND
+ * the file reference lines, and the `image-user` row's metadata keeps the file
+ * metadata.
+ *
  * Vision degradation: `@makers/deepseek-v4-flash` may not support image input.
  * If the gateway rejects the multimodal request with a 400 whose text mentions
  * image/vision/multimodal, the turn is retried ONCE without images: the system
@@ -40,6 +48,7 @@ import {
   SELF_ID,
   STORE_READ_LIMIT,
   TOOL_RESULT_CONTEXT_BUDGET,
+  ValidationError,
   asMakersContext,
   clampText,
   createSSEResponse,
@@ -119,8 +128,14 @@ const MODEL_TOOL_RESULT_MAX = 4_000
 const CLIENT_TOOL_RESULT_MAX = 600
 /** How many LLM attempts per turn: 1 normal + 1 vision-degraded retry max. */
 const MAX_VISION_ATTEMPTS = 2
-/** Max images accepted per chat turn (server-side cap, same as the frontend). */
-const MAX_IMAGES_PER_REQUEST = 3
+/**
+ * Max images accepted per chat turn. Aligned with the frontend
+ * `MAX_ATTACHMENTS = 4`: one attachment contributes AT MOST one image entry
+ * (raster image → images[] + files[]; SVG → files[] + rasterized PNG in
+ * images[]; plain file → files[] only), so 4 attachments can never exceed 4
+ * images.
+ */
+const MAX_IMAGES_PER_REQUEST = 4
 /** Max decoded size per image (4MB — a base64 string of ~5.6M chars). */
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024
 /** Every image must be a local `data:image/...;base64,...` URL. L-7: only
@@ -130,12 +145,14 @@ const MAX_IMAGE_BYTES = 4 * 1024 * 1024
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp);base64,/i
 
 /**
- * Max files accepted per chat turn (server-side cap). Arbitrary files (md, pdf,
- * zip, csv, binaries, …) are stored to the conversation-scoped blob and only
- * their metadata reaches the model, so the per-turn cap is the same generous
- * 3 as images.
+ * Max files accepted per chat turn. Arbitrary files (md, pdf, zip, csv,
+ * binaries, …) are stored to the conversation-scoped blob and only their
+ * metadata reaches the model. Kept in parity with `MAX_IMAGES_PER_REQUEST`
+ * (= frontend `MAX_ATTACHMENTS = 4`): raster images are ALSO stored as files
+ * (blob copy) and SVG attachments are stored as a file plus a rasterized
+ * image, so one attachment yields at most one entry per array.
  */
-const MAX_FILES_PER_REQUEST = 3
+const MAX_FILES_PER_REQUEST = 4
 /** Max decoded size per uploaded file (4MB — same as the image limit; a base64
  * string of ~5.6M chars). Kept in parity with `MAX_IMAGE_BYTES` so one upload
  * policy applies to every carrier. */
@@ -1076,8 +1093,15 @@ async function persistUserMessage(
   const hasImages = images.length > 0
   const hasFiles = files.length > 0
   if (hasImages) {
+    // Images + files together is legal: the content array carries the text +
+    // image_url parts (with the file reference lines folded into the text
+    // part), and the file metadata rides along so the row is self-describing.
     await persistHistory(context, conversationId, 'user', storeContent, {
-      metadata: { kind: 'image-user', hasImage: true },
+      metadata: {
+        kind: 'image-user',
+        hasImage: true,
+        ...(hasFiles ? { files: files.map((f) => ({ key: f.key, name: f.name, mime: f.mime, size: f.size })) } : {}),
+      },
     })
     return
   }
@@ -1197,20 +1221,26 @@ async function archiveMergeFragment(
   })
 }
 
-/** One OpenAI-ready content value for the incoming user turn. */
+/**
+ * One OpenAI-ready content value for the incoming user turn. Images and files
+ * may arrive together: the text part carries the message plus the file
+ * reference lines (so the model can still read the stored blobs), followed by
+ * one image_url part per image.
+ */
 function buildUserContent(message: string, images: string[], files: UploadedFile[]): LlmContent {
+  const fileLines = files.map((file) => formatFileReference(file))
+  const text = message.trim()
+    ? fileLines.length > 0
+      ? `${message.trim()}\n${fileLines.join('\n')}`
+      : message.trim()
+    : fileLines.join('\n')
   if (images.length > 0) {
     const parts: LlmContentPart[] = []
-    if (message.trim()) parts.push({ type: 'text', text: message })
+    if (text) parts.push({ type: 'text', text })
     for (const url of images) parts.push({ type: 'image_url', image_url: { url } })
     return parts
   }
-  if (files.length > 0) {
-    const lines = files.map((file) => formatFileReference(file))
-    return message.trim()
-      ? `${message.trim()}\n${lines.join('\n')}`
-      : lines.join('\n')
-  }
+  if (files.length > 0) return text
   return message
 }
 
@@ -1239,7 +1269,7 @@ function formatFileReference(file: UploadedFile): string {
 async function validateAndStoreFiles(context: MakersContext, files: ChatFileInput[]): Promise<UploadedFile[]> {
   if (files.length === 0) return []
   if (files.length > MAX_FILES_PER_REQUEST) {
-    throw new Error(`一次最多发送 ${MAX_FILES_PER_REQUEST} 个文件（收到 ${files.length} 个）`)
+    throw new ValidationError(`一次最多发送 ${MAX_FILES_PER_REQUEST} 个文件（收到 ${files.length} 个）`)
   }
   const conversationId = resolveConversationId(context, SELF_ID)
   const uploaded: UploadedFile[] = []
@@ -1256,13 +1286,13 @@ async function validateAndStoreFiles(context: MakersContext, files: ChatFileInpu
       name = typeof input.name === 'string' ? input.name.trim() : ''
       mimeHint = typeof input.type === 'string' ? input.type.trim() : ''
     }
-    if (!data || typeof data !== 'string' || !data.trim()) throw new Error('每个文件都必须带 data:<mime>;base64 数据')
+    if (!data || typeof data !== 'string' || !data.trim()) throw new ValidationError('每个文件都必须带 data:<mime>;base64 数据')
     const decoded = decodeDataUrl(data.trim())
     if (decoded === null) {
-      throw new Error('文件必须是 data:<mime>;base64 数据（不支持远程 URL）')
+      throw new ValidationError('文件必须是 data:<mime>;base64 数据（不支持远程 URL）')
     }
     if (decoded.bytes.length > MAX_FILE_BYTES) {
-      throw new Error(`单个文件不能超过 4MB`)
+      throw new ValidationError(`单个文件不能超过 4MB`)
     }
     const mime = mimeHint || decoded.mime
     const safeName = sanitizeFileName(name || `${mimeExtension(mime) ?? 'file'}`)
@@ -1312,13 +1342,14 @@ export async function onRequest(context: any): Promise<Response> {
     const message = messageValue(ctx)
     const images = validateImages(imagesValue(ctx))
     const fileInputs = filesValue(ctx)
-    if (!message.trim() && images.length === 0 && fileInputs.length === 0) throw new Error('message is required and must not be empty.')
-    // M1: images and files together cannot be sent in one turn — a file-only
-    // persist would drop the image parts (and vice-versa) and orphan the stored
-    // blob. Reject clearly up front so no half-stored upload reaches the blob.
-    if (images.length > 0 && fileInputs.length > 0) {
-      throw new Error('图片和文件不能同时发送，请分开发送（一次只发图片或只发文件）。')
+    if (!message.trim() && images.length === 0 && fileInputs.length === 0) {
+      throw new ValidationError('message is required and must not be empty.')
     }
+    // Images and files MAY be sent together (the frontend sends every image in
+    // both arrays: images[] for the vision model + files[] to persist the blob,
+    // and SVG as a file plus a rasterized PNG in images[]). buildUserContent
+    // keeps both, and persistUserMessage stores the image-user row with the
+    // file metadata, so nothing is dropped or orphaned.
     const conversationId = resolveConversationId(ctx, SELF_ID)
     // DND gate (plan B — ONLY the body `source` field decides): a blocked
     // source (user/heartbeat/timer) is persisted into context but NOT answered
@@ -1339,10 +1370,11 @@ export async function onRequest(context: any): Promise<Response> {
     // the interactive chat path — it becomes a full `runHeartbeat` turn (own
     // wake-trigger text, solitude HEARTBEAT_SYSTEM, auto-compact, diary, state)
     // and returns the same HeartbeatResult envelope as the old /heartbeat.
-    // The inbound `message` body (`[system: heartbeat] …`) is a reference
-    // payload only — runHeartbeat is self-contained and builds its own trigger.
+    // The inbound `message` body (`[system: heartbeat] …`) carries the atm-sent
+    // `time:` line. runHeartbeat extracts it (verbatim) and only appends its own
+    // `## 现状` section — it does NOT re-generate the time.
     if (source === 'heartbeat') {
-      const result = await runHeartbeat(ctx, { signal })
+      const result = await runHeartbeat(ctx, { signal, message })
       return jsonOk({
         text: result.text,
         turns: result.turns,
@@ -1351,6 +1383,9 @@ export async function onRequest(context: any): Promise<Response> {
         savedFiles: result.savedFiles,
         now: result.now,
         files: result.files,
+        // A retry inside the dedupe window (HEARTBEAT_DEDUPE_MS) ran nothing —
+        // surface it so the caller can tell a skipped wake from a real turn.
+        ...(result.deduped ? { deduped: true } : {}),
       })
     }
     if (wantsJson(ctx)) {
@@ -1457,16 +1492,16 @@ function validateImages(images: string[]): string[] {
   const valid: string[] = []
   for (const url of images) {
     if (!IMAGE_DATA_URL_RE.test(url)) {
-      throw new Error('图片必须是 data:image/...;base64 数据（不支持远程 URL）')
+      throw new ValidationError('图片必须是 data:image/...;base64 数据（不支持远程 URL）')
     }
     const b64 = url.slice(url.indexOf(',') + 1)
     if (base64ByteLength(b64) > MAX_IMAGE_BYTES) {
-      throw new Error('单张图片不能超过 4MB')
+      throw new ValidationError('单张图片不能超过 4MB')
     }
     valid.push(url)
   }
   if (valid.length > MAX_IMAGES_PER_REQUEST) {
-    throw new Error(`一次最多发送 ${MAX_IMAGES_PER_REQUEST} 张图片（收到 ${valid.length} 张）`)
+    throw new ValidationError(`一次最多发送 ${MAX_IMAGES_PER_REQUEST} 张图片（收到 ${valid.length} 张）`)
   }
   return valid
 }

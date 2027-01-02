@@ -260,7 +260,8 @@ export async function blobReadTool(
       // "can the model see this" for the gateway, and not every vision model
       // accepts SVG. blob_read alone opts in to shipping the SVG's base64 as an
       // image_url so SVG-rendering ends receive the actual graphic.
-      const svg = imageMimeFromKey(key) === null && /\.svg$/i.test(key.trim())
+      // SVG is recognised ONLY by the key's `.svg` extension (trimmed).
+      const svg = /\.svg$/i.test(key.trim())
       const mime = svg ? 'image/svg+xml' : imageMimeFromKey(key)
       if (mime !== null && (typeof value === 'string' || value instanceof Uint8Array || value instanceof ArrayBuffer)) {
         const bytes = typeof value === 'string'
